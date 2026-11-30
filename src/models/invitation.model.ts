@@ -60,8 +60,6 @@ const invitationSchema = new Schema<IInvitation>(
     token: {
       type: String,
       required: true,
-      unique: true,
-      index: true,
     },
     invitedBy: {
       type: Schema.Types.ObjectId,
@@ -78,7 +76,6 @@ const invitationSchema = new Schema<IInvitation>(
     expiresAt: {
       type: Date,
       required: true,
-      index: true,
     },
     isRevoked: {
       type: Boolean,

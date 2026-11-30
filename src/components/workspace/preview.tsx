@@ -1,18 +1,21 @@
 "use client";
 
 import * as React from "react";
-import { RefreshCw, Loader2, WifiOff, Terminal } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import { Loader2, WifiOff, Terminal } from "lucide-react";
 
 interface PreviewProps {
   html: string | null;
   isLoading: boolean;
   error: string | null;
-  onRefresh: () => void;
+  frameRef?: React.RefObject<HTMLIFrameElement | null>;
 }
 
-export function Preview({ html, isLoading, error, onRefresh }: PreviewProps) {
-  const iframeRef = React.useRef<HTMLIFrameElement>(null);
+export function Preview({
+  html,
+  isLoading,
+  error,
+  frameRef,
+}: PreviewProps) {
   const [iframeError, setIframeError] = React.useState(false);
 
   const handleIframeLoad = () => {
@@ -34,10 +37,6 @@ export function Preview({ html, isLoading, error, onRefresh }: PreviewProps) {
               Open an HTML/JS file and hit Run to see your project preview here.
             </p>
           </div>
-          <Button variant="outline" size="sm" onClick={onRefresh}>
-            <RefreshCw className="size-3.5 mr-1.5" />
-            Refresh
-          </Button>
         </div>
       </div>
     );
@@ -66,48 +65,27 @@ export function Preview({ html, isLoading, error, onRefresh }: PreviewProps) {
               {error ?? "Failed to load preview."}
             </p>
           </div>
-          <div className="flex gap-2 justify-center">
-            <Button variant="outline" size="sm" onClick={onRefresh}>
-              <RefreshCw className="size-3.5 mr-1.5" />
-              Retry
-            </Button>
-          </div>
         </div>
       </div>
     );
   }
 
   return (
-    <div className="flex h-full flex-col bg-background">
-      <div className="flex h-8 shrink-0 items-center justify-between border-b border-border px-3 bg-card/50 text-xs">
-        <div className="flex items-center gap-2 text-xs text-muted-foreground">
-          <span className="flex items-center gap-1.5">
-            <span className="size-2 rounded-full bg-green-500" />
-            Live Preview
-          </span>
+    <div className="relative h-full min-h-0 bg-background">
+      <iframe
+        ref={frameRef}
+        srcDoc={html ?? undefined}
+        className="w-full h-full border-0"
+        sandbox="allow-scripts allow-forms allow-popups"
+        onLoad={handleIframeLoad}
+        onError={handleIframeError}
+        title="Project Preview"
+      />
+      {isLoading && (
+        <div className="absolute inset-0 flex items-center justify-center bg-background/80 z-10">
+          <Loader2 className="size-8 text-primary animate-spin" />
         </div>
-        <div className="flex items-center gap-1">
-          <Button variant="ghost" size="icon-sm" onClick={onRefresh} title="Refresh">
-            <RefreshCw className="size-3.5" />
-          </Button>
-        </div>
-      </div>
-      <div className="flex-1 relative min-h-0">
-        <iframe
-          ref={iframeRef}
-          srcDoc={html ?? undefined}
-          className="w-full h-full border-0"
-          sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads allow-top-navigation-by-user-activation"
-          onLoad={handleIframeLoad}
-          onError={handleIframeError}
-          title="Project Preview"
-        />
-        {isLoading && (
-          <div className="absolute inset-0 flex items-center justify-center bg-background/80 z-10">
-            <Loader2 className="size-8 text-primary animate-spin" />
-          </div>
-        )}
-      </div>
+      )}
     </div>
   );
 }

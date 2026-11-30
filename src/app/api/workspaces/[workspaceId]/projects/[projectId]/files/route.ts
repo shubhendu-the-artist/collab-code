@@ -1,14 +1,22 @@
 import { NextResponse } from "next/server";
-import { connectToDatabase } from "@/lib/db";
-import { requireApiUser } from "@/lib/session";
-import { WorkspaceModel } from "@/models/workspace.model";
-import { ProjectModel } from "@/models/project.model";
-import { MembershipModel } from "@/models/membership.model";
-import { ProjectFileModel } from "@/models/project-file.model";
-import { canReadFiles, canManageFiles } from "@/lib/rbac";
-import { ensureProjectStarterFiles } from "@/lib/project-starter-files";
+import mongoose from "mongoose";
 import { z } from "zod";
-import { WorkspaceRole } from "@/types/domain";
+import {
+  detectLanguageFromFilename,
+  isIgnoredRuntimePath,
+} from "@/lib/constants";
+import { connectToDatabase } from "@/lib/db";
+import { ensureProjectRootFolder, ensureProjectStarterFiles } from "@/lib/project-starter-files";
+import { ensureParentFolders, normalizeVirtualPath } from "@/lib/project-fs";
+import { canManageFiles, canReadFiles } from "@/lib/rbac";
+import {
+  hashFileContent,
+  recordActivity,
+  resolveProjectAccess,
+} from "@/lib/server-context";
+import { requireApiUser } from "@/lib/session";
+import { ProjectFileModel } from "@/models/project-file.model";
+import type { FileNode } from "@/types/domain";
 
 const initializeFilesSchema = z.object({
   initializeStarterFiles: z.literal(true),
@@ -16,133 +24,58 @@ const initializeFilesSchema = z.object({
 
 const createFileSchema = z.object({
   parentId: z.string().regex(/^[a-f\d]{24}$/i).optional(),
-  name: z.string().trim().min(1).max(255).refine(
-    (name) => name !== "." && name !== ".." && !/[\\/]/.test(name),
-    "Name cannot contain path separators"
-  ),
+  path: z.string().trim().min(1).max(1024).optional(),
+  name: z
+    .string()
+    .trim()
+    .min(1)
+    .max(255)
+    .refine(
+      (name) => name !== "." && name !== ".." && !/[\\/]/.test(name),
+      "Name cannot contain path separators"
+    )
+    .optional(),
   type: z.enum(["file", "folder"]),
   language: z.string().max(30).optional(),
-  content: z.string().optional(),
+  content: z.string().max(500_000).optional(),
 });
 
-
-interface ProjectFileContext {
-  workspace: { _id: any; name: string; slug: string } | null;
-  project: { _id: any; workspaceId: any; name: string; slug: string } | null;
-  membership: { role: string; userId: any; workspaceId: any } | null;
-  errorResponse?: NextResponse;
-}
-
-async function getProjectFileContext(
-  workspaceId: string,
-  projectId: string,
-  userId: string
-): Promise<ProjectFileContext> {
-  try {
-    await connectToDatabase();
-
-    const workspace = await WorkspaceModel.findById(workspaceId).lean();
-    if (!workspace) {
-      return {
-        workspace: null,
-        project: null,
-        membership: null,
-        errorResponse: NextResponse.json(
-          { error: "Workspace not found" },
-          { status: 404 }
-        ),
-      };
-    }
-
-    const project = await ProjectModel.findById(projectId).lean();
-    if (!project || project.workspaceId.toString() !== workspaceId) {
-      return {
-        workspace,
-        project: null,
-        membership: null,
-        errorResponse: NextResponse.json(
-          { error: "Project not found" },
-          { status: 404 }
-        ),
-      };
-    }
-
-    const membership = await MembershipModel.findOne({
-      userId,
-      workspaceId: workspace._id,
-    }).lean();
-
-    if (!membership) {
-      return {
-        workspace,
-        project,
-        membership: null,
-        errorResponse: NextResponse.json(
-          { error: "Not a member of this workspace" },
-          { status: 403 }
-        ),
-      };
-    }
-
-    return { workspace, project, membership };
-  } catch (error) {
-    return {
-      workspace: null,
-      project: null,
-      membership: null,
-      errorResponse: NextResponse.json(
-        { error: "Failed to fetch project" },
-        { status: 500 }
-      ),
-    };
-  }
-}
-
-interface FileNode {
-  _id: any;
-  projectId: any;
-  parentId?: any;
+interface LeanFileDoc {
+  _id: mongoose.Types.ObjectId;
+  projectId: mongoose.Types.ObjectId;
+  parentId?: mongoose.Types.ObjectId;
   name: string;
   path: string;
-  type: string;
+  type: "file" | "folder";
   language?: string;
-  sizeBytes: number;
+  content?: string;
+  sizeBytes?: number;
+  contentHash?: string;
   yjsDocId?: string;
   createdAt: Date;
   updatedAt: Date;
 }
 
-interface FileTreeNode {
-  id: string;
-  projectId: string;
-  parentId: string | null;
-  name: string;
-  path: string;
-  type: string;
-  language?: string;
-  sizeBytes: number;
-  yjsDocId?: string;
-  children: FileTreeNode[];
-  createdAt: string;
-  updatedAt: string;
-}
-
-function buildFileTree(files: FileNode[], parentId: string | null = null): FileTreeNode[] {
+function buildFileTree(
+  files: LeanFileDoc[],
+  parentId: string | null = null
+): FileNode[] {
   return files
-    .filter((f) => (f.parentId?.toString() ?? null) === parentId)
-    .map((f) => ({
-      id: f._id.toString(),
-      projectId: f.projectId.toString(),
-      parentId: f.parentId?.toString() ?? null,
-      name: f.name,
-      path: f.path,
-      type: f.type,
-      language: f.language,
-      sizeBytes: f.sizeBytes ?? 0,
-      yjsDocId: f.yjsDocId,
-      children: buildFileTree(files, f._id.toString()),
-      createdAt: f.createdAt.toISOString(),
-      updatedAt: f.updatedAt.toISOString(),
+    .filter((file) => (file.parentId?.toString() ?? null) === parentId)
+    .map((file) => ({
+      id: file._id.toString(),
+      projectId: file.projectId.toString(),
+      parentId: file.parentId?.toString() ?? null,
+      name: file.name,
+      path: file.path,
+      type: file.type,
+      language: file.language,
+      sizeBytes: file.sizeBytes ?? 0,
+      contentHash: file.contentHash,
+      yjsDocId: file.yjsDocId,
+      children: buildFileTree(files, file._id.toString()),
+      createdAt: file.createdAt.toISOString(),
+      updatedAt: file.updatedAt.toISOString(),
     }));
 }
 
@@ -154,32 +87,65 @@ export async function GET(
   if (errorResponse) return errorResponse;
 
   const { workspaceId, projectId } = await params;
-  const { workspace, project, membership, errorResponse: ctxError } =
-    await getProjectFileContext(workspaceId, projectId, user.id);
+  const access = await resolveProjectAccess(workspaceId, projectId, user.id);
+  if (access.errorResponse) return access.errorResponse;
 
-  if (ctxError) return ctxError;
-
-  if (!membership || !canReadFiles(membership.role as WorkspaceRole)) {
+  if (!canReadFiles(access.role)) {
     return NextResponse.json(
       { error: "Insufficient permissions to view files" },
       { status: 403 }
     );
   }
 
+  const { searchParams } = new URL(request.url);
+  const includeContent = searchParams.get("includeContent") === "true";
+
   try {
     await connectToDatabase();
 
-    const files = await ProjectFileModel.find({
+    let files = await ProjectFileModel.find({
       projectId,
       isDeleted: false,
     })
+      .select(includeContent ? {} : { content: 0 })
       .sort({ type: -1, name: 1 })
-        .lean<FileNode[]>();
+      .lean<LeanFileDoc[]>();
 
-    const tree = buildFileTree(files);
+    if (files.length === 0) {
+      await ensureProjectRootFolder(access.project._id, access.project.name);
+      files = await ProjectFileModel.find({
+        projectId,
+        isDeleted: false,
+      })
+        .select(includeContent ? {} : { content: 0 })
+        .sort({ type: -1, name: 1 })
+        .lean<LeanFileDoc[]>();
+    }
+
+    const visibleFiles = files.filter((file) => !isIgnoredRuntimePath(file.path));
+    const tree = buildFileTree(visibleFiles);
+
+    if (includeContent) {
+      const flatFiles = visibleFiles.map((file) => ({
+        id: file._id.toString(),
+        projectId: file.projectId.toString(),
+        parentId: file.parentId?.toString() ?? null,
+        name: file.name,
+        path: file.path,
+        type: file.type,
+        language: file.language,
+        content: file.content ?? "",
+        sizeBytes: file.sizeBytes ?? 0,
+        contentHash: file.contentHash,
+        yjsDocId: file.yjsDocId,
+        createdAt: file.createdAt.toISOString(),
+        updatedAt: file.updatedAt.toISOString(),
+      }));
+      return NextResponse.json({ files: tree, flatFiles });
+    }
 
     return NextResponse.json({ files: tree });
-  } catch (error) {
+  } catch {
     return NextResponse.json(
       { error: "Failed to fetch file tree" },
       { status: 500 }
@@ -195,16 +161,10 @@ export async function POST(
   if (errorResponse) return errorResponse;
 
   const { workspaceId, projectId } = await params;
-  const { workspace, project, membership, errorResponse: ctxError } =
-    await getProjectFileContext(workspaceId, projectId, user.id);
+  const access = await resolveProjectAccess(workspaceId, projectId, user.id);
+  if (access.errorResponse) return access.errorResponse;
 
-  if (ctxError) return ctxError;
-
-  if (!project) {
-    return NextResponse.json({ error: "Project not found" }, { status: 404 });
-  }
-
-  if (!membership || !canManageFiles(membership.role as WorkspaceRole)) {
+  if (!canManageFiles(access.role)) {
     return NextResponse.json(
       { error: "Insufficient permissions to create files" },
       { status: 403 }
@@ -222,7 +182,11 @@ export async function POST(
   if (initialize.success) {
     try {
       await connectToDatabase();
-      await ensureProjectStarterFiles(project._id, project.name);
+      await ensureProjectStarterFiles(access.project._id, access.project.name, {
+        template: access.project.template,
+        languageVariant: access.project.languageVariant,
+        isEmpty: false,
+      });
       return NextResponse.json({ initialized: true });
     } catch {
       return NextResponse.json(
@@ -233,9 +197,14 @@ export async function POST(
   }
 
   const parsed = createFileSchema.safeParse(body);
-  if (!parsed.success) {
+  if (!parsed.success || (!parsed.data.name && !parsed.data.path)) {
     return NextResponse.json(
-      { error: "Validation failed", details: parsed.error.flatten().fieldErrors },
+      {
+        error: "Validation failed",
+        details: parsed.success
+          ? { name: ["Either name or path is required"] }
+          : parsed.error.flatten().fieldErrors,
+      },
       { status: 400 }
     );
   }
@@ -243,38 +212,75 @@ export async function POST(
   try {
     await connectToDatabase();
 
-    let parentPath = "/";
-    const rootFolder = await ensureProjectStarterFiles(
-      project._id,
-      project.name
+    const rootFolder = await ensureProjectRootFolder(
+      access.project._id,
+      access.project.name
     );
-    let parentId: string | undefined = rootFolder._id.toString();
 
-    if (parsed.data.parentId) {
-      const parent = await ProjectFileModel.findById(parsed.data.parentId);
-      if (
-        !parent ||
-        parent.projectId.toString() !== projectId ||
-        parent.isDeleted
-      ) {
-        return NextResponse.json(
-          { error: "Parent folder not found" },
-          { status: 404 }
-        );
+    let resolvedPath: string;
+    let resolvedName: string;
+    let parentId: mongoose.Types.ObjectId;
+
+    if (parsed.data.path) {
+      resolvedPath = normalizeVirtualPath(parsed.data.path);
+      const segments = resolvedPath.slice(1).split("/");
+      resolvedName = segments.pop()!;
+      const parentPath = segments.length === 0 ? "/" : `/${segments.join("/")}`;
+      parentId = await ensureParentFolders(access.project._id, parentPath);
+    } else {
+      resolvedName = parsed.data.name!;
+      let parentPathPrefix = "/";
+      parentId = rootFolder._id;
+
+      if (parsed.data.parentId) {
+        const parent = await ProjectFileModel.findById(parsed.data.parentId).lean<{
+          _id: mongoose.Types.ObjectId;
+          projectId: mongoose.Types.ObjectId;
+          path: string;
+          type: "file" | "folder";
+          isDeleted: boolean;
+        } | null>();
+        if (
+          !parent ||
+          parent.projectId.toString() !== projectId ||
+          parent.isDeleted
+        ) {
+          return NextResponse.json(
+            { error: "Parent folder not found" },
+            { status: 404 }
+          );
+        }
+        if (parent.type !== "folder") {
+          return NextResponse.json(
+            { error: "Parent must be a folder" },
+            { status: 400 }
+          );
+        }
+        parentPathPrefix = parent.path === "/" ? "/" : `${parent.path}/`;
+        parentId = parent._id;
       }
-      if (parent.type !== "folder") {
+
+      resolvedPath = `${parentPathPrefix}${resolvedName}`;
+      if (isIgnoredRuntimePath(resolvedPath)) {
         return NextResponse.json(
-          { error: "Parent must be a folder" },
+          { error: "Runtime directories are excluded from project storage" },
           { status: 400 }
         );
       }
-      parentPath = parent.path === "/" ? "/" : `${parent.path}/`;
-      parentId = parent._id.toString();
     }
 
-    const newPath = `${parentPath}${parsed.data.name}`;
+    await ProjectFileModel.deleteMany({
+      projectId,
+      path: resolvedPath,
+      isDeleted: true,
+    });
 
-    const existing = await ProjectFileModel.findOne({ projectId, path: newPath });
+    const existing = await ProjectFileModel.findOne({
+      projectId,
+      path: resolvedPath,
+    })
+      .select("_id")
+      .lean();
     if (existing) {
       return NextResponse.json(
         { error: "File or folder already exists at this path" },
@@ -282,22 +288,32 @@ export async function POST(
       );
     }
 
+    const content = parsed.data.type === "file" ? parsed.data.content ?? "" : "";
     const language =
-      parsed.data.language ??
-      (parsed.data.type === "file"
-        ? detectLanguageFromFilename(parsed.data.name)
-        : undefined);
+      parsed.data.type === "file"
+        ? parsed.data.language ?? detectLanguageFromFilename(resolvedName)
+        : undefined;
 
     const file = await ProjectFileModel.create({
       projectId,
       parentId,
-      name: parsed.data.name,
-      path: newPath,
+      name: resolvedName,
+      path: resolvedPath,
       type: parsed.data.type,
       language,
-      content: parsed.data.content ?? "",
-      sizeBytes: Buffer.byteLength(parsed.data.content ?? "", "utf8"),
-      contentHash: await hashContent(parsed.data.content ?? ""),
+      content,
+      sizeBytes: Buffer.byteLength(content, "utf8"),
+      contentHash: hashFileContent(content),
+    });
+
+    await recordActivity({
+      workspaceId,
+      projectId: access.project._id,
+      actorId: user.id,
+      action: parsed.data.type === "folder" ? "folder.created" : "file.created",
+      targetType: "file",
+      targetId: file._id.toString(),
+      summary: `Created ${parsed.data.type} ${resolvedPath}`,
     });
 
     return NextResponse.json(
@@ -305,12 +321,14 @@ export async function POST(
         file: {
           id: file._id.toString(),
           projectId: file.projectId.toString(),
-          parentId: file.parentId?.toString(),
+          parentId: file.parentId?.toString() ?? null,
           name: file.name,
           path: file.path,
           type: file.type,
           language: file.language,
+          content: file.content,
           sizeBytes: file.sizeBytes,
+          contentHash: file.contentHash,
           yjsDocId: file.yjsDocId,
           createdAt: file.createdAt.toISOString(),
           updatedAt: file.updatedAt.toISOString(),
@@ -330,44 +348,12 @@ export async function POST(
         { status: 409 }
       );
     }
+    if (error instanceof Error && error.message.startsWith("Invalid file path")) {
+      return NextResponse.json({ error: error.message }, { status: 400 });
+    }
     return NextResponse.json(
       { error: "Failed to create file" },
       { status: 500 }
     );
   }
-}
-
-function detectLanguageFromFilename(filename: string): string {
-  const parts = filename.toLowerCase().split(".");
-  if (parts.length < 2) return "plaintext";
-  const ext = parts[parts.length - 1];
-  const LANGUAGE_BY_EXTENSION: Record<string, string> = {
-    ts: "typescript",
-    tsx: "typescript",
-    js: "javascript",
-    jsx: "javascript",
-    mjs: "javascript",
-    cjs: "javascript",
-    json: "json",
-    md: "markdown",
-    mdx: "markdown",
-    css: "css",
-    scss: "scss",
-    html: "html",
-    py: "python",
-    go: "go",
-    rs: "rust",
-    yml: "yaml",
-    yaml: "yaml",
-    sh: "shell",
-    sql: "sql",
-    env: "plaintext",
-    txt: "plaintext",
-  };
-  return LANGUAGE_BY_EXTENSION[ext] ?? "plaintext";
-}
-
-async function hashContent(content: string): Promise<string> {
-  const crypto = await import("node:crypto");
-  return crypto.createHash("sha256").update(content).digest("hex");
 }

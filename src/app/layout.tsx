@@ -14,7 +14,10 @@ export const metadata: Metadata = {
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
     <html lang="en" className="dark h-full antialiased">
-      <body className="min-h-full bg-background text-foreground flex flex-col selection:bg-primary/25 selection:text-foreground">
+      <body
+        className="min-h-full bg-background text-foreground flex flex-col selection:bg-primary/25 selection:text-foreground"
+        suppressHydrationWarning
+      >
         <TooltipProvider delayDuration={250}>{children}</TooltipProvider>
       </body>
     </html>

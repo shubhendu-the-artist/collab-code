@@ -1,16 +1,25 @@
 import { NextResponse } from "next/server";
 import mongoose from "mongoose";
+import { z } from "zod";
+import { AiServiceError } from "@/lib/ai";
+import { generateProjectWithAi } from "@/lib/ai-project-generator";
 import { connectToDatabase } from "@/lib/db";
+import { ensureProjectStarterFiles } from "@/lib/project-starter-files";
+import {
+  getTemplateMetadata,
+  type TemplateFileSpec,
+} from "@/lib/project-templates";
+import { canCreateProject, canReadProject } from "@/lib/rbac";
+import { recordActivity, resolveWorkspaceAccess } from "@/lib/server-context";
 import { requireApiUser } from "@/lib/session";
-import { WorkspaceModel } from "@/models/workspace.model";
-import { ProjectModel } from "@/models/project.model";
-import { MembershipModel } from "@/models/membership.model";
 import { GroupModel } from "@/models/group.model";
 import { ProjectFileModel } from "@/models/project-file.model";
-import { canCreateProject, canReadProject } from "@/lib/rbac";
-import { ensureProjectStarterFiles } from "@/lib/project-starter-files";
-// import { updateProjectSchema } from "@/lib/rbac"; // unused
-import { z } from "zod";
+import { ProjectModel } from "@/models/project.model";
+import {
+  PROJECT_TEMPLATE_IDS,
+  type ProjectRuntimeConfig,
+  type ProjectTemplateId,
+} from "@/types/domain";
 
 function toSlug(value: string): string {
   return value
@@ -26,77 +35,41 @@ const createProjectSchema = z.object({
   slug: z.string().min(2).max(50).regex(/^[a-z0-9-]+$/).optional(),
   description: z.string().max(500).optional(),
   groupId: z.string().optional(),
+  template: z.enum(PROJECT_TEMPLATE_IDS).default("static-html"),
+  languageVariant: z.enum(["js", "ts"]).optional(),
+  isEmpty: z.boolean().default(false),
+  aiPrompt: z.string().trim().max(4000).optional(),
 });
 
-
-interface WorkspaceContext {
-  workspace: { _id: any; name: string; slug: string; memberIds?: any[] } | null;
-  membership: { role: string; userId: any; workspaceId: any } | null;
-  errorResponse?: NextResponse;
-}
-
-async function getWorkspaceContext(
-  workspaceId: string,
-  userId: string
-): Promise<WorkspaceContext> {
-  try {
-    await connectToDatabase();
-
-    const workspace = await WorkspaceModel.findById(workspaceId).lean<{ _id: any; name: string; slug: string; memberIds?: any[] } | null>();
-    if (!workspace) {
-      return {
-        workspace: null,
-        membership: null,
-        errorResponse: NextResponse.json(
-          { error: "Workspace not found" },
-          { status: 404 }
-        ),
-      };
-    }
-
-    const membership = await MembershipModel.findOne({
-      userId,
-      workspaceId: workspace._id,
-    }).lean<{ role: string; userId: any; workspaceId: any } | null>();
-
-    if (!membership) {
-      return {
-        workspace,
-        membership: null,
-        errorResponse: NextResponse.json(
-          { error: "Not a member of this workspace" },
-          { status: 403 }
-        ),
-      };
-    }
-
-    return { workspace, membership };
-  } catch (error) {
-    return {
-      workspace: null,
-      membership: null,
-      errorResponse: NextResponse.json(
-        { error: "Failed to fetch workspace" },
-        { status: 500 }
-      ),
-    };
-  }
+interface LeanPopulatedProject {
+  _id: mongoose.Types.ObjectId;
+  workspaceId: mongoose.Types.ObjectId;
+  groupId?: { _id: mongoose.Types.ObjectId; name: string } | mongoose.Types.ObjectId | null;
+  name: string;
+  slug: string;
+  description?: string;
+  template?: ProjectTemplateId;
+  languageVariant?: "js" | "ts";
+  framework?: "static" | "react" | "vue" | "nextjs" | "express";
+  isEmpty?: boolean;
+  aiGenerated?: boolean;
+  runtimeConfig?: ProjectRuntimeConfig;
+  settings: Record<string, unknown>;
+  updatedAt: Date;
 }
 
 export async function GET(
-  request: Request,
+  _request: Request,
   { params }: { params: Promise<{ workspaceId: string }> }
 ) {
   const { user, errorResponse } = await requireApiUser();
   if (errorResponse) return errorResponse;
 
   const { workspaceId } = await params;
-  const { workspace, membership, errorResponse: ctxError } =
-    await getWorkspaceContext(workspaceId, user.id);
+  const access = await resolveWorkspaceAccess(workspaceId, user.id);
+  if (access.errorResponse) return access.errorResponse;
 
-  if (ctxError) return ctxError;
-
-  if (!membership || !canReadProject(membership.role as "owner" | "admin" | "developer" | "viewer")) {
+  if (!canReadProject(access.role)) {
     return NextResponse.json(
       { error: "Insufficient permissions to view projects" },
       { status: 403 }
@@ -105,26 +78,41 @@ export async function GET(
 
   try {
     await connectToDatabase();
-
     const projects = await ProjectModel.find({ workspaceId })
       .populate("groupId", "name")
-        .lean<{ _id: any; workspaceId: any; groupId: { _id: any; name: string } | any; name: string; slug: string; description?: string; primaryLanguage?: string; settings: Record<string, unknown>; updatedAt: Date }[]>();
+      .sort({ updatedAt: -1 })
+      .lean<LeanPopulatedProject[]>();
 
-        const formattedProjects = projects.map((p) => ({
-      id: p._id.toString(),
-      workspaceId: p.workspaceId.toString(),
-      groupId: p.groupId?._id?.toString(),
-              groupName: p.groupId?.name ?? undefined,
-      name: p.name,
-      slug: p.slug,
-      description: p.description,
-      primaryLanguage: p.primaryLanguage,
-      settings: p.settings,
-      updatedAt: p.updatedAt.toISOString(),
-    }));
+    const formattedProjects = projects.map((project) => {
+      const populatedGroup =
+        project.groupId &&
+        typeof project.groupId === "object" &&
+        "name" in project.groupId
+          ? project.groupId
+          : null;
+      return {
+        id: project._id.toString(),
+        workspaceId: project.workspaceId.toString(),
+        groupId: populatedGroup
+          ? populatedGroup._id.toString()
+          : project.groupId?.toString(),
+        groupName: populatedGroup?.name,
+        name: project.name,
+        slug: project.slug,
+        description: project.description,
+        template: project.template ?? "static-html",
+        languageVariant: project.languageVariant ?? "js",
+        framework: project.framework ?? "static",
+        isEmpty: Boolean(project.isEmpty),
+        aiGenerated: Boolean(project.aiGenerated),
+        runtimeConfig: project.runtimeConfig,
+        settings: project.settings,
+        updatedAt: project.updatedAt.toISOString(),
+      };
+    });
 
     return NextResponse.json({ projects: formattedProjects });
-  } catch (error) {
+  } catch {
     return NextResponse.json(
       { error: "Failed to fetch projects" },
       { status: 500 }
@@ -140,12 +128,10 @@ export async function POST(
   if (errorResponse) return errorResponse;
 
   const { workspaceId } = await params;
-  const { workspace, membership, errorResponse: ctxError } =
-    await getWorkspaceContext(workspaceId, user.id);
+  const access = await resolveWorkspaceAccess(workspaceId, user.id);
+  if (access.errorResponse) return access.errorResponse;
 
-  if (ctxError) return ctxError;
-
-  if (!membership || !canCreateProject(membership.role as "owner" | "admin" | "developer" | "viewer")) {
+  if (!canCreateProject(access.role)) {
     return NextResponse.json(
       { error: "Insufficient permissions to create projects" },
       { status: 403 }
@@ -167,15 +153,34 @@ export async function POST(
     );
   }
 
+  const {
+    name,
+    description,
+    groupId: rawGroupId,
+    template,
+    isEmpty,
+    aiPrompt,
+  } = parsed.data;
+
+  const templateMeta = getTemplateMetadata(template);
+  const languageVariant = templateMeta.supportsVariantToggle
+    ? parsed.data.languageVariant ?? templateMeta.defaultVariant
+    : templateMeta.defaultVariant;
+
   try {
     await connectToDatabase();
 
-    const slug = parsed.data.slug || toSlug(parsed.data.name);
+    const slug = parsed.data.slug || toSlug(name);
+    if (slug.length < 2) {
+      return NextResponse.json(
+        { error: "Project name must contain at least 2 alphanumeric characters" },
+        { status: 400 }
+      );
+    }
 
-    const existing = await ProjectModel.findOne({
-      workspaceId,
-      slug,
-    });
+    const existing = await ProjectModel.findOne({ workspaceId, slug })
+      .select("_id")
+      .lean();
     if (existing) {
       return NextResponse.json(
         { error: "Project slug already taken in this workspace" },
@@ -184,8 +189,13 @@ export async function POST(
     }
 
     let groupId: string | undefined;
-    if (parsed.data.groupId) {
-      const group = await GroupModel.findById(parsed.data.groupId);
+    if (rawGroupId) {
+      if (!mongoose.Types.ObjectId.isValid(rawGroupId)) {
+        return NextResponse.json({ error: "Invalid group ID" }, { status: 400 });
+      }
+      const group = await GroupModel.findById(rawGroupId)
+        .select("workspaceId")
+        .lean<{ _id: mongoose.Types.ObjectId; workspaceId: mongoose.Types.ObjectId } | null>();
       if (!group || group.workspaceId.toString() !== workspaceId) {
         return NextResponse.json(
           { error: "Group not found in this workspace" },
@@ -195,19 +205,50 @@ export async function POST(
       groupId = group._id.toString();
     }
 
+    let customFiles: TemplateFileSpec[] | undefined;
+    let runtimeConfig = templateMeta.runtimeConfig;
+    let resolvedDescription = description?.trim() || undefined;
+    let aiGenerated = false;
+
+    if (aiPrompt && !isEmpty) {
+      const generated = await generateProjectWithAi({
+        name,
+        template,
+        languageVariant,
+        prompt: aiPrompt,
+        signal: request.signal,
+      });
+      customFiles = generated.files;
+      runtimeConfig = generated.runtimeConfig;
+      aiGenerated = true;
+      if (!resolvedDescription && generated.description) {
+        resolvedDescription = generated.description.slice(0, 500);
+      }
+    }
+
     const projectId = new mongoose.Types.ObjectId();
     let project;
     try {
-      const rootFolder = await ensureProjectStarterFiles(
-        projectId,
-        parsed.data.name
-      );
+      const rootFolder = await ensureProjectStarterFiles(projectId, name, {
+        template,
+        languageVariant,
+        isEmpty,
+        customFiles,
+      });
+
       project = await ProjectModel.create({
-        name: parsed.data.name,
+        _id: projectId,
+        name,
         slug,
-        description: parsed.data.description,
+        description: resolvedDescription,
         workspaceId,
         groupId,
+        template,
+        languageVariant,
+        framework: templateMeta.framework,
+        isEmpty,
+        aiGenerated,
+        runtimeConfig,
         rootFolderId: rootFolder._id,
       });
     } catch (error) {
@@ -215,6 +256,16 @@ export async function POST(
       await ProjectModel.findByIdAndDelete(projectId);
       throw error;
     }
+
+    await recordActivity({
+      workspaceId,
+      projectId: project._id,
+      actorId: user.id,
+      action: aiGenerated ? "project.generated_ai" : "project.created",
+      targetType: "project",
+      targetId: project._id.toString(),
+      summary: `Created ${templateMeta.name} project "${project.name}"`,
+    });
 
     return NextResponse.json(
       {
@@ -225,6 +276,12 @@ export async function POST(
           name: project.name,
           slug: project.slug,
           description: project.description,
+          template: project.template,
+          languageVariant: project.languageVariant,
+          framework: project.framework,
+          isEmpty: project.isEmpty,
+          aiGenerated: project.aiGenerated,
+          runtimeConfig: project.runtimeConfig,
           settings: project.settings,
           updatedAt: project.updatedAt.toISOString(),
         },
@@ -232,6 +289,12 @@ export async function POST(
       { status: 201 }
     );
   } catch (error) {
+    if (error instanceof AiServiceError) {
+      return NextResponse.json(
+        { error: error.message },
+        { status: error.status }
+      );
+    }
     if (
       typeof error === "object" &&
       error !== null &&
@@ -243,6 +306,7 @@ export async function POST(
         { status: 409 }
       );
     }
+    console.error("Failed to create project:", error);
     return NextResponse.json(
       { error: "Failed to create project" },
       { status: 500 }

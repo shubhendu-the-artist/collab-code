@@ -8,14 +8,28 @@ import { canManageMembers } from "@/lib/rbac";
 import { ROLE_RANK } from "@/lib/constants";
 import { z } from "zod";
 import { WorkspaceRole } from "@/types/domain";
+import type mongoose from "mongoose";
 
 const updateMemberRoleSchema = z.object({
   role: z.enum(["owner", "admin", "developer", "viewer"]),
 });
 
+type LeanWorkspaceDoc = {
+  _id: mongoose.Types.ObjectId;
+  name: string;
+  slug: string;
+  memberIds?: mongoose.Types.ObjectId[];
+};
+
+type LeanMembershipDoc = {
+  role: string;
+  userId: mongoose.Types.ObjectId;
+  workspaceId: mongoose.Types.ObjectId;
+};
+
 interface WorkspaceMembershipContext {
-  workspace: { _id: any; name: string; slug: string; memberIds?: any[] } | null;
-  membership: { role: string; userId: any; workspaceId: any } | null;
+  workspace: LeanWorkspaceDoc | null;
+  membership: LeanMembershipDoc | null;
   errorResponse?: NextResponse;
 }
 
@@ -26,7 +40,7 @@ async function getWorkspaceMembership(
   try {
     await connectToDatabase();
 
-    const workspace = await WorkspaceModel.findById(workspaceId).lean();
+    const workspace = await WorkspaceModel.findById(workspaceId).lean<LeanWorkspaceDoc | null>();
     if (!workspace) {
       return {
         workspace: null,
@@ -42,7 +56,7 @@ async function getWorkspaceMembership(
       userId,
       workspaceId: workspace._id,
       groupId: { $exists: false },
-    }).lean();
+    }).lean<LeanMembershipDoc | null>();
 
     if (!membership) {
       return {
@@ -56,7 +70,7 @@ async function getWorkspaceMembership(
     }
 
     return { workspace, membership };
-  } catch (error) {
+  } catch {
     return {
       workspace: null,
       membership: null,
@@ -76,7 +90,7 @@ export async function GET(
   if (errorResponse) return errorResponse;
 
   const { workspaceId } = await params;
-  const { workspace, membership, errorResponse: ctxError } =
+  const { errorResponse: ctxError } =
     await getWorkspaceMembership(workspaceId, user.id);
 
   if (ctxError) return ctxError;
@@ -85,7 +99,7 @@ export async function GET(
     await connectToDatabase();
 
       interface PopulatedUser {
-        _id: any;
+        _id: mongoose.Types.ObjectId;
         name: string;
         email: string;
         avatarColor: string;
@@ -93,7 +107,7 @@ export async function GET(
       }
 
       interface PopulatedMembership {
-        _id: any;
+        _id: mongoose.Types.ObjectId;
         userId: PopulatedUser;
         role: string;
         joinedAt: Date;

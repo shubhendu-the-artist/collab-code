@@ -7,16 +7,29 @@ import { MembershipModel } from "@/models/membership.model";
 import { canManageGroups } from "@/lib/rbac";
 import { z } from "zod";
 import { WorkspaceRole } from "@/types/domain";
+import type mongoose from "mongoose";
 
 const createGroupSchema = z.object({
   name: z.string().trim().min(2).max(60),
   description: z.string().max(300).optional(),
 });
 
+type LeanWorkspaceDoc = {
+  _id: mongoose.Types.ObjectId;
+  name: string;
+  slug: string;
+  memberIds?: mongoose.Types.ObjectId[];
+};
+
+type LeanMembershipDoc = {
+  role: string;
+  userId: mongoose.Types.ObjectId;
+  workspaceId: mongoose.Types.ObjectId;
+};
 
 interface WorkspaceContext {
-  workspace: { _id: any; name: string; slug: string; memberIds?: any[] } | null;
-  membership: { role: string; userId: any; workspaceId: any } | null;
+  workspace: LeanWorkspaceDoc | null;
+  membership: LeanMembershipDoc | null;
   errorResponse?: NextResponse;
 }
 
@@ -27,7 +40,7 @@ async function getWorkspaceContext(
   try {
     await connectToDatabase();
 
-    const workspace = await WorkspaceModel.findById(workspaceId).lean();
+    const workspace = await WorkspaceModel.findById(workspaceId).lean<LeanWorkspaceDoc | null>();
     if (!workspace) {
       return {
         workspace: null,
@@ -43,7 +56,7 @@ async function getWorkspaceContext(
       userId,
       workspaceId: workspace._id,
       groupId: { $exists: false },
-    }).lean();
+    }).lean<LeanMembershipDoc | null>();
 
     if (!membership) {
       return {
@@ -57,7 +70,7 @@ async function getWorkspaceContext(
     }
 
     return { workspace, membership };
-  } catch (error) {
+  } catch {
     return {
       workspace: null,
       membership: null,
@@ -77,7 +90,7 @@ export async function GET(
   if (errorResponse) return errorResponse;
 
   const { workspaceId } = await params;
-  const { workspace, membership, errorResponse: ctxError } =
+  const { errorResponse: ctxError } =
     await getWorkspaceContext(workspaceId, user.id);
 
   if (ctxError) return ctxError;
@@ -86,15 +99,15 @@ export async function GET(
     await connectToDatabase();
 
     interface PopulatedMember {
-          _id: any;
+          _id: mongoose.Types.ObjectId;
           name: string;
           email: string;
           avatarColor: string;
         }
 
         interface PopulatedGroup {
-          _id: any;
-          workspaceId: any;
+          _id: mongoose.Types.ObjectId;
+          workspaceId: mongoose.Types.ObjectId;
           name: string;
           description?: string;
           memberIds?: PopulatedMember[];
@@ -139,7 +152,7 @@ export async function POST(
   if (errorResponse) return errorResponse;
 
   const { workspaceId } = await params;
-  const { workspace, membership, errorResponse: ctxError } =
+  const { membership, errorResponse: ctxError } =
     await getWorkspaceContext(workspaceId, user.id);
 
   if (ctxError) return ctxError;

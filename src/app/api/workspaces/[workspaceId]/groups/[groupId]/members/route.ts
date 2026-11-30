@@ -14,10 +14,28 @@ const groupMemberSchema = z.object({
   userId: z.string().regex(/^[a-f\d]{24}$/i),
 });
 
+type LeanWorkspaceDoc = {
+  _id: mongoose.Types.ObjectId;
+  name: string;
+  slug: string;
+};
+
+type LeanGroupDoc = {
+  _id: mongoose.Types.ObjectId;
+  workspaceId: mongoose.Types.ObjectId;
+  memberIds: mongoose.Types.ObjectId[];
+};
+
+type LeanMembershipDoc = {
+  role: string;
+  userId: mongoose.Types.ObjectId;
+  workspaceId: mongoose.Types.ObjectId;
+};
+
 interface GroupMemberContext {
-  workspace: { _id: any; name: string; slug: string } | null;
-  group: { _id: any; workspaceId: any; memberIds: any[] } | null;
-  membership: { role: string; userId: any; workspaceId: any } | null;
+  workspace: LeanWorkspaceDoc | null;
+  group: LeanGroupDoc | null;
+  membership: LeanMembershipDoc | null;
   errorResponse?: NextResponse;
 }
 
@@ -29,7 +47,7 @@ async function getGroupMemberContext(
   try {
     await connectToDatabase();
 
-    const workspace = await WorkspaceModel.findById(workspaceId).lean();
+    const workspace = await WorkspaceModel.findById(workspaceId).lean<LeanWorkspaceDoc | null>();
     if (!workspace) {
       return {
         workspace: null,
@@ -42,7 +60,7 @@ async function getGroupMemberContext(
       };
     }
 
-    const group = await GroupModel.findById(groupId).lean();
+    const group = await GroupModel.findById(groupId).lean<LeanGroupDoc | null>();
     if (!group || group.workspaceId.toString() !== workspaceId) {
       return {
         workspace,
@@ -59,7 +77,7 @@ async function getGroupMemberContext(
       userId,
       workspaceId: workspace._id,
       groupId: { $exists: false },
-    }).lean();
+    }).lean<LeanMembershipDoc | null>();
 
     if (!membership) {
       return {
@@ -74,7 +92,7 @@ async function getGroupMemberContext(
     }
 
     return { workspace, group, membership };
-  } catch (error) {
+  } catch {
     return {
       workspace: null,
       group: null,
@@ -95,7 +113,7 @@ export async function GET(
   if (errorResponse) return errorResponse;
 
   const { workspaceId, groupId } = await params;
-  const { workspace, group, membership, errorResponse: ctxError } =
+  const { membership, errorResponse: ctxError } =
     await getGroupMemberContext(workspaceId, groupId, user.id);
 
   if (ctxError) return ctxError;
@@ -111,7 +129,7 @@ export async function GET(
     await connectToDatabase();
 
       interface PopulatedMember {
-        _id: any;
+        _id: mongoose.Types.ObjectId;
         name: string;
         email: string;
         avatarColor: string;
@@ -151,7 +169,7 @@ export async function POST(
   if (errorResponse) return errorResponse;
 
   const { workspaceId, groupId } = await params;
-  const { workspace, group, membership, errorResponse: ctxError } =
+  const { membership, errorResponse: ctxError } =
     await getGroupMemberContext(workspaceId, groupId, user.id);
 
   if (ctxError) return ctxError;
@@ -272,7 +290,7 @@ export async function DELETE(
   if (errorResponse) return errorResponse;
 
   const { workspaceId, groupId } = await params;
-  const { workspace, group, membership, errorResponse: ctxError } =
+  const { membership, errorResponse: ctxError } =
     await getGroupMemberContext(workspaceId, groupId, user.id);
 
   if (ctxError) return ctxError;

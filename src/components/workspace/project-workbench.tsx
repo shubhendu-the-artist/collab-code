@@ -9,10 +9,12 @@ import {
   FilePlus,
   Folder,
   FolderOpen,
+  FolderPlus,
+  Plus,
   Pencil,
   Play,
   RefreshCw,
-  Terminal,
+  Search,
   Trash2,
   X,
   Globe,
@@ -29,14 +31,6 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import { useLayoutStore } from "@/stores/layout-store";
 import type { FileNode, SaveStatus } from "@/types/domain";
 import type * as Monaco from "monaco-editor";
@@ -45,11 +39,60 @@ import {
   type ConsoleMessage,
 } from "@/components/workspace/console-output";
 import { Preview } from "@/components/workspace/preview";
+import { WebContainerTerminal } from "@/components/workspace/webcontainer-terminal";
 import {
   detectLanguageFromFilename,
 } from "@/lib/constants";
+import { getTemplateMetadata } from "@/lib/project-templates";
+import { useWebContainer } from "@/hooks/use-webcontainer";
+import type {
+  CollaboratorPresence,
+  ConnectionStatus,
+  ConsoleEntry,
+  ProjectRuntimeConfig,
+  ProjectTemplateId,
+  SessionUser,
+} from "@/types/domain";
+import { useCollab } from "@/hooks/use-collab";
 
 const PREVIEW_TAB_ID = "__preview__";
+const BROWSER_CONSOLE_METHODS = [
+  "log",
+  "info",
+  "warn",
+  "error",
+  "debug",
+] as const;
+
+function formatConsoleValue(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (value instanceof Error) {
+    return value.stack ?? `${value.name}: ${value.message}`;
+  }
+  if (typeof value === "undefined") return "undefined";
+  if (typeof value === "bigint") return `${value}n`;
+  if (typeof value === "function") return value.name || "[Function]";
+
+  try {
+    const seen = new WeakSet<object>();
+    const serialized = JSON.stringify(value, (_key, nestedValue: unknown) => {
+      if (typeof nestedValue === "bigint") return `${nestedValue}n`;
+      if (typeof nestedValue === "object" && nestedValue !== null) {
+        if (seen.has(nestedValue)) return "[Circular]";
+        seen.add(nestedValue);
+      }
+      return nestedValue;
+    });
+    return serialized ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function formatConsoleArguments(values: unknown[]): string {
+  return values.map(formatConsoleValue).join(" ").slice(0, 10_000);
+}
+
 const HTML_TAGS = [
   "a",
   "abbr",
@@ -174,11 +217,17 @@ const MonacoEditor = dynamic(() => import("@monaco-editor/react"), {
 });
 
 interface ProjectWorkbenchProps {
+  currentUser?: SessionUser | null;
   workspaceId?: string;
   projectId?: string;
   onSaveStatusChange: (status: SaveStatus) => void;
   onProjectNameChange: (name: string) => void;
+  onProjectTemplateNameChange: (name: string | null) => void;
   onPreviewUrlChange: (url: string | null) => void;
+  onCollaborationChange?: (
+    status: ConnectionStatus,
+    collaborators: CollaboratorPresence[]
+  ) => void;
 }
 
 interface EditorDocument {
@@ -222,17 +271,46 @@ function languageFromName(name: string): string {
   return detectLanguageFromFilename(name);
 }
 
+function resolveLocalProjectPath(
+  sourcePath: string,
+  reference: string
+): string | null {
+  const trimmed = reference.trim();
+  if (!trimmed || /^(?:[a-z][a-z\d+.-]*:|\/\/|#)/i.test(trimmed)) {
+    return null;
+  }
+  const target = trimmed.split(/[?#]/, 1)[0].replace(/\\/g, "/");
+  const segments = target.startsWith("/")
+    ? []
+    : sourcePath.split("/").slice(1, -1);
+  for (const segment of target.split("/")) {
+    if (!segment || segment === ".") continue;
+    if (segment === "..") {
+      if (segments.length === 0) return null;
+      segments.pop();
+    } else {
+      segments.push(segment);
+    }
+  }
+  return segments.length ? `/${segments.join("/")}` : null;
+}
+
 export function ProjectWorkbench({
+  currentUser,
   workspaceId,
   projectId,
   onSaveStatusChange,
   onProjectNameChange,
+  onProjectTemplateNameChange,
   onPreviewUrlChange,
+  onCollaborationChange,
 }: ProjectWorkbenchProps) {
   const {
     explorerOpen,
     bottomPanelOpen,
+    bottomPanelTab,
     toggleBottomPanel,
+    setBottomPanelTab,
   } = useLayoutStore();
   const [files, setFiles] = React.useState<FileNode[]>([]);
   const [tabs, setTabs] = React.useState<EditorDocument[]>([]);
@@ -249,26 +327,72 @@ export function ProjectWorkbench({
     React.useState<FileDialogAction | null>(null);
   const [dialogName, setDialogName] = React.useState("");
   const [mutationLoading, setMutationLoading] = React.useState(false);
-  const [newFileType, setNewFileType] = React.useState<"html" | "css" | "js">(
-    "html"
-  );
+  const [newFileType, setNewFileType] = React.useState<"" | "html" | "css" | "js">("");
 
   const [consoleMessages, setConsoleMessages] = React.useState<ConsoleMessage[]>(
     []
   );
+  const [browserConsoleMessages, setBrowserConsoleMessages] = React.useState<
+    ConsoleMessage[]
+  >([]);
   const consoleIdRef = React.useRef(0);
   const [previewHtml, setPreviewHtml] = React.useState<string | null>(null);
-  const previewBlobUrlRef = React.useRef<string | null>(null);
+  const staticPreviewFrameRef = React.useRef<HTMLIFrameElement | null>(null);
   const [previewLoading, setPreviewLoading] = React.useState(false);
   const [previewError, setPreviewError] = React.useState<string | null>(null);
+  const [previewRoute, setPreviewRoute] = React.useState<{
+    projectId: string | null;
+    path: string;
+  }>({ projectId: null, path: "/" });
+  const [previewAddressDraft, setPreviewAddressDraft] = React.useState<
+    string | null
+  >(null);
+  const [previewAddressError, setPreviewAddressError] = React.useState<
+    string | null
+  >(null);
+  const [previewPortDraft, setPreviewPortDraft] = React.useState<string>("");
+  const [projectTemplate, setProjectTemplate] =
+    React.useState<ProjectTemplateId>("static-html");
+  const [projectRealtimeCollab, setProjectRealtimeCollab] =
+    React.useState(true);
+  const [readOnly, setReadOnly] = React.useState(false);
+  const [projectName, setProjectName] = React.useState<string | null>(null);
+  const [editorReady, setEditorReady] = React.useState(false);
+  const [runtimeConfig, setRuntimeConfig] =
+    React.useState<ProjectRuntimeConfig | undefined>();
+  const [runtimeLoadedProjectId, setRuntimeLoadedProjectId] = React.useState<
+    string | null
+  >(null);
+  const nextTerminalIdRef = React.useRef(2);
+  const [terminalState, setTerminalState] = React.useState<{
+    terminals: Array<{ id: number }>;
+    activeTerminalId: number | null;
+  }>({
+    terminals: [{ id: 1 }],
+    activeTerminalId: 1,
+  });
+  const [terminalPanelMounted, setTerminalPanelMounted] = React.useState(
+    () => bottomPanelTab === "terminal"
+  );
+  const runtimeProjectIdRef = React.useRef<string | null>(null);
+  const runtimeTrackedPathsRef = React.useRef<Set<string>>(new Set());
+  const editorRef =
+    React.useRef<Monaco.editor.IStandaloneCodeEditor | null>(null);
+  const editorModelRef = React.useRef<Monaco.editor.ITextModel | null>(null);
+  const collabBindingCleanupRef = React.useRef<(() => void) | null>(null);
 
   const rootFolder = files.find((file) => file.path === "/");
   const activeTab = tabs.find((tab) => tab.id === activeFileId) ?? null;
+  const projectCategory = getTemplateMetadata(projectTemplate).category;
 
   const loadProject = React.useCallback(async () => {
-    if (!workspaceId || !projectId) return;
+    if (!workspaceId || !projectId) {
+      onProjectTemplateNameChange(null);
+      return;
+    }
     setLoading(true);
     setError(null);
+    onProjectTemplateNameChange(null);
     try {
       const base = projectApi(workspaceId, projectId);
       const [projectResponse, filesResponse] = await Promise.all([
@@ -282,11 +406,30 @@ export function ProjectWorkbench({
         throw new Error(await getErrorMessage(filesResponse, "Failed to load project files"));
       }
       const projectBody = (await projectResponse.json()) as {
-        project: { name: string };
+        project: {
+          name: string;
+          template?: ProjectTemplateId;
+          runtimeConfig?: ProjectRuntimeConfig;
+          isEmpty?: boolean;
+          settings?: { enableRealtimeCollab?: boolean };
+        };
+        role?: string;
       };
+      const template = projectBody.project.template ?? "static-html";
+      setProjectTemplate(template);
+      onProjectTemplateNameChange(getTemplateMetadata(template).name);
+      setProjectName(projectBody.project.name);
+      setRuntimeConfig(projectBody.project.runtimeConfig);
+      setProjectRealtimeCollab(
+        projectBody.project.settings?.enableRealtimeCollab !== false
+      );
+      setReadOnly(projectBody.role === "viewer");
       let filesBody = (await filesResponse.json()) as { files: FileNode[] };
       const rootFolder = filesBody.files.find((file) => file.path === "/");
-      if (!rootFolder || rootFolder.children.length === 0) {
+      if (
+        !rootFolder ||
+        (!projectBody.project.isEmpty && rootFolder.children.length === 0)
+      ) {
         const initializeResponse = await fetch(`${base}/files`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -326,7 +469,12 @@ export function ProjectWorkbench({
     } finally {
       setLoading(false);
     }
-  }, [onProjectNameChange, projectId, workspaceId]);
+  }, [
+    onProjectNameChange,
+    onProjectTemplateNameChange,
+    projectId,
+    workspaceId,
+  ]);
 
   React.useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -337,6 +485,10 @@ export function ProjectWorkbench({
 
   React.useEffect(() => {
     function handleConsoleMessage(event: MessageEvent) {
+      if (event.source !== staticPreviewFrameRef.current?.contentWindow) return;
+      if (event.origin !== "null" && event.origin !== window.location.origin) {
+        return;
+      }
       if (!event.data || event.data.type !== "console") return;
       const { level, text } = event.data;
       if (
@@ -348,16 +500,15 @@ export function ProjectWorkbench({
       ) {
         return;
       }
-      setConsoleMessages((current) => {
-        const next = [
-          ...current,
-          {
-            id: consoleIdRef.current++,
-            level,
-            text: String(text ?? ""),
-            time: Date.now(),
-          },
-        ];
+      const message: ConsoleMessage = {
+        id: consoleIdRef.current++,
+        level,
+        text: String(text ?? ""),
+        source: "static-preview",
+        time: Date.now(),
+      };
+      setBrowserConsoleMessages((current) => {
+        const next = [...current, message];
         return next.slice(-500);
       });
     }
@@ -366,7 +517,82 @@ export function ProjectWorkbench({
     return () => window.removeEventListener("message", handleConsoleMessage);
   }, []);
 
-  const buildPreview = async () => {
+  React.useEffect(() => {
+    const originalMethods = new Map<
+      (typeof BROWSER_CONSOLE_METHODS)[number],
+      Console[(typeof BROWSER_CONSOLE_METHODS)[number]]
+    >();
+    const pendingMessages: ConsoleMessage[] = [];
+    let flushTimer: number | null = null;
+
+    const queueMessage = (
+      level: ConsoleMessage["level"],
+      text: string
+    ) => {
+      pendingMessages.push({
+        id: consoleIdRef.current++,
+        level,
+        text: text.slice(0, 10_000),
+        source: "browser",
+        time: Date.now(),
+      });
+      if (flushTimer !== null) return;
+      flushTimer = window.setTimeout(() => {
+        flushTimer = null;
+        const batch = pendingMessages.splice(0);
+        setBrowserConsoleMessages((current) =>
+          [...current, ...batch].slice(-500)
+        );
+      }, 0);
+    };
+
+    for (const method of BROWSER_CONSOLE_METHODS) {
+      const original = console[method];
+      originalMethods.set(method, original);
+      console[method] = (...values) => {
+        original.apply(console, values);
+        queueMessage(method, formatConsoleArguments(values));
+      };
+    }
+
+    const handleWindowError = (event: ErrorEvent) => {
+      const location =
+        event.filename && event.lineno
+          ? ` (${event.filename}:${event.lineno}${event.colno ? `:${event.colno}` : ""})`
+          : "";
+      queueMessage(
+        "error",
+        `${event.message || "Uncaught frontend error"}${location}${
+          event.error instanceof Error && event.error.stack
+            ? `\n${event.error.stack}`
+            : ""
+        }`
+      );
+    };
+    const handleUnhandledRejection = (event: PromiseRejectionEvent) => {
+      queueMessage(
+        "error",
+        `Unhandled promise rejection: ${formatConsoleValue(event.reason)}`
+      );
+    };
+
+    window.addEventListener("error", handleWindowError);
+    window.addEventListener("unhandledrejection", handleUnhandledRejection);
+
+    return () => {
+      if (flushTimer !== null) window.clearTimeout(flushTimer);
+      window.removeEventListener("error", handleWindowError);
+      window.removeEventListener(
+        "unhandledrejection",
+        handleUnhandledRejection
+      );
+      for (const [method, original] of originalMethods) {
+        console[method] = original;
+      }
+    };
+  }, []);
+
+  const buildPreview = React.useCallback(async () => {
     const htmlExtension = (name: string) => name.endsWith(".html");
 
     const flattenFileNodes = (nodes: FileNode[]): FileNode[] => {
@@ -381,6 +607,39 @@ export function ProjectWorkbench({
     };
 
     const allFiles = flattenFileNodes(files);
+    const storedPreviewPath =
+      previewRoute.projectId === projectId ? previewRoute.path : "/";
+    let staticRoutePath =
+      projectCategory === "static"
+        ? storedPreviewPath.split(/[?#]/, 1)[0] || "/"
+        : "/";
+    try {
+      staticRoutePath = decodeURIComponent(staticRoutePath);
+    } catch {
+      setPreviewHtml(null);
+      setPreviewError("The static preview path is not a valid URL.");
+      setPreviewLoading(false);
+      return;
+    }
+
+    const requestedHtmlPaths =
+      staticRoutePath === "/"
+        ? []
+        : /\.html$/i.test(staticRoutePath)
+          ? [staticRoutePath]
+          : [
+              `${staticRoutePath.replace(/\/+$/, "")}.html`,
+              `${staticRoutePath.replace(/\/+$/, "")}/index.html`,
+            ];
+    const requestedHtmlFile = requestedHtmlPaths
+      .map((path) => allFiles.find((file) => file.type === "file" && file.path === path))
+      .find((file) => file !== undefined);
+    if (staticRoutePath !== "/" && !requestedHtmlFile) {
+      setPreviewHtml(null);
+      setPreviewError(`No static HTML page exists at ${staticRoutePath}.`);
+      setPreviewLoading(false);
+      return;
+    }
 
     const fetchFileContent = async (fileId: string): Promise<string> => {
       if (!workspaceId || !projectId) return "";
@@ -406,6 +665,7 @@ export function ProjectWorkbench({
     };
 
     const htmlFileNode =
+      requestedHtmlFile ??
       allFiles.find((f) => f.type === "file" && f.name === "index.html") ??
       allFiles.find((f) => f.type === "file" && htmlExtension(f.name));
     const htmlTabFile =
@@ -420,20 +680,22 @@ export function ProjectWorkbench({
       const linkRegex = /<link[^>]*href=["']([^"']+)["'][^>]*>/gi;
       let linkMatch;
       while ((linkMatch = linkRegex.exec(htmlContent)) !== null) {
-        connectedCssFiles.add(linkMatch[1].replace(/^\.\//, ""));
+        const path = resolveLocalProjectPath(htmlFile?.path ?? "/", linkMatch[1]);
+        if (path) connectedCssFiles.add(path);
       }
       const scriptRegex = /<script[^>]*src=["']([^"']+)["'][^>]*>/gi;
       let scriptMatch;
       while ((scriptMatch = scriptRegex.exec(htmlContent)) !== null) {
-        connectedJsFiles.add(scriptMatch[1].replace(/^\.\//, ""));
+        const path = resolveLocalProjectPath(htmlFile?.path ?? "/", scriptMatch[1]);
+        if (path) connectedJsFiles.add(path);
       }
     }
 
     const cssFile = allFiles.find(
-      (f) => f.type === "file" && connectedCssFiles.has(f.name)
+      (f) => f.type === "file" && connectedCssFiles.has(f.path)
     );
     const jsFile = allFiles.find(
-      (f) => f.type === "file" && connectedJsFiles.has(f.name)
+      (f) => f.type === "file" && connectedJsFiles.has(f.path)
     );
 
     const [cssContent, jsContent] = await Promise.all([
@@ -492,34 +754,19 @@ export function ProjectWorkbench({
 
     const documentHtml = `<!DOCTYPE html>\n${previewDocument.documentElement.outerHTML}`;
 
-    if (previewBlobUrlRef.current) {
-      URL.revokeObjectURL(previewBlobUrlRef.current);
-    }
-    const blob = new Blob([documentHtml], { type: "text/html" });
-    previewBlobUrlRef.current = URL.createObjectURL(blob);
-
     setPreviewHtml(documentHtml);
     setPreviewLoading(false);
     setPreviewError(null);
-  };
+  }, [files, previewRoute, projectCategory, projectId, tabs, workspaceId]);
 
   React.useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
-    buildPreview();
-  }, [tabs]);
+    void buildPreview();
+  }, [buildPreview]);
 
   React.useEffect(() => {
     onPreviewUrlChange(previewHtml);
   }, [previewHtml, onPreviewUrlChange]);
-
-  React.useEffect(() => {
-    return () => {
-      if (previewBlobUrlRef.current) {
-        URL.revokeObjectURL(previewBlobUrlRef.current);
-        previewBlobUrlRef.current = null;
-      }
-    };
-  }, []);
 
   React.useEffect(() => {
     if (!activeTab || activeTab.content === activeTab.savedContent) {
@@ -594,9 +841,255 @@ export function ProjectWorkbench({
     }
   }, [projectId, workspaceId]);
 
+  const persistRuntimeSnapshot = React.useCallback(
+    async (
+      entries: Array<{
+        path: string;
+        type: "file" | "folder";
+        content: string;
+      }>
+    ) => {
+      if (!workspaceId || !projectId) return;
+      const persistableEntries = entries.filter(
+        (entry) =>
+          !/(?:^|\/)(?:\.env[^/]*|\.npmrc|\.pypirc|id_rsa|id_ed25519)(?:\/|$)/i.test(
+            entry.path
+          ) && !/\.(?:pem|p12|pfx|key|keystore)$/i.test(entry.path)
+      );
+      const currentPaths = new Set(
+        persistableEntries
+          .filter((entry) => entry.path !== "/")
+          .map((entry) => entry.path)
+      );
+      const removedPaths = [...runtimeTrackedPathsRef.current].filter(
+        (path) => !currentPaths.has(path)
+      );
+      const upserts = persistableEntries
+        .filter((entry) => entry.type === "file")
+        .map((entry) => ({ path: entry.path, content: entry.content }));
+      const syncUrl = `${projectApi(workspaceId, projectId)}/files/sync`;
+      const sendBatches = async <T,>(
+        values: T[],
+        size: number,
+        bodyForBatch: (batch: T[]) => unknown
+      ) => {
+        for (let index = 0; index < values.length; index += size) {
+          const response = await fetch(syncUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(bodyForBatch(values.slice(index, index + size))),
+          });
+          if (!response.ok) {
+            throw new Error(
+              await getErrorMessage(response, "Failed to synchronize runtime files")
+            );
+          }
+        }
+      };
+
+      await sendBatches(upserts, 100, (batch) => ({
+        upserts: batch,
+        source: "webcontainer",
+      }));
+      await sendBatches(removedPaths, 100, (batch) => ({
+        deletes: batch,
+        source: "webcontainer",
+      }));
+      runtimeTrackedPathsRef.current = currentPaths;
+      await refreshFiles();
+    },
+    [projectId, refreshFiles, workspaceId]
+  );
+
+  const {
+    webcontainer,
+    status: runtimeStatus,
+    error: runtimeError,
+    previewUrl,
+    ports,
+    selectPreviewPort,
+    bootAndRun,
+    restartServer,
+    stopServer,
+    syncFile: syncRuntimeFile,
+    removeEntry: removeRuntimeEntry,
+    installPackages,
+  } = useWebContainer({
+    projectId,
+    projectName: projectName ?? undefined,
+    onConsoleEntry: React.useCallback((entry: ConsoleEntry) => {
+      if (entry.source === "webcontainer-preview") {
+        setBrowserConsoleMessages((current) =>
+          [
+            ...current,
+            {
+              id: consoleIdRef.current++,
+              level: entry.level,
+              text: entry.text,
+              source: entry.source,
+              time: entry.time,
+            },
+          ].slice(-500)
+        );
+        return;
+      }
+
+      setConsoleMessages((current) =>
+        [
+          ...current,
+          {
+            id: consoleIdRef.current++,
+            level: entry.level,
+            text: entry.text,
+            source: entry.source ?? "runtime",
+            time: entry.time,
+          },
+        ].slice(-500)
+      );
+    }, []),
+    onFilesExported: readOnly ? undefined : persistRuntimeSnapshot,
+  });
+
+  const {
+    connectionStatus: collabConnectionStatus,
+    isSynced: collabIsSynced,
+    collaborators: collabCollaborators,
+    error: collabError,
+    bindMonaco,
+  } = useCollab({
+    workspaceId,
+    projectId,
+    fileId: activeTab?.id,
+    currentUser,
+    enabled: projectRealtimeCollab,
+  });
+  const displayedError =
+    error ?? (collabError ? `Collaboration: ${collabError}` : null);
+
+  React.useEffect(() => {
+    onCollaborationChange?.(
+      collabConnectionStatus,
+      collabCollaborators
+    );
+  }, [
+    collabCollaborators,
+    collabConnectionStatus,
+    onCollaborationChange,
+  ]);
+
+  React.useEffect(() => {
+    collabBindingCleanupRef.current?.();
+    collabBindingCleanupRef.current = null;
+    if (
+      !collabIsSynced ||
+      !editorReady ||
+      !editorRef.current ||
+      !editorModelRef.current
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    void bindMonaco(editorRef.current, editorModelRef.current)
+      .then((cleanup) => {
+        if (cancelled) cleanup();
+        else collabBindingCleanupRef.current = cleanup;
+      })
+      .catch((bindingError: unknown) => {
+        setError(
+          bindingError instanceof Error
+            ? `Collaboration binding failed: ${bindingError.message}`
+            : "Collaboration binding failed."
+        );
+      });
+
+    return () => {
+      cancelled = true;
+      collabBindingCleanupRef.current?.();
+      collabBindingCleanupRef.current = null;
+    };
+  }, [
+    activeTab?.id,
+    bindMonaco,
+    collabIsSynced,
+    editorReady,
+  ]);
+
+  React.useEffect(() => {
+    if (
+      !activeTab ||
+      activeTab.content !== activeTab.savedContent ||
+      runtimeProjectIdRef.current !== projectId
+    ) {
+      return;
+    }
+    void syncRuntimeFile(activeTab.path, activeTab.content).catch(
+      (runtimeSyncError: unknown) => {
+        setError(
+          runtimeSyncError instanceof Error
+            ? `Saved to project storage, but runtime sync failed: ${runtimeSyncError.message}`
+            : "Saved to project storage, but runtime sync failed."
+        );
+      }
+    );
+  }, [
+    activeTab,
+    activeTab?.content,
+    activeTab?.path,
+    activeTab?.savedContent,
+    projectId,
+    syncRuntimeFile,
+  ]);
+
+  const syncPersistedFilesToRuntime = React.useCallback(async () => {
+    if (
+      !workspaceId ||
+      !projectId ||
+      runtimeProjectIdRef.current !== projectId
+    ) {
+      return;
+    }
+    const response = await fetch(
+      `${projectApi(workspaceId, projectId)}/files?includeContent=true`
+    );
+    if (!response.ok) {
+      throw new Error(
+        await getErrorMessage(response, "Failed to load project files for runtime sync")
+      );
+    }
+    const body = (await response.json()) as {
+      flatFiles?: ProjectFileResponse[];
+    };
+    const projectFiles = (body.flatFiles ?? []).filter(
+      (file) =>
+        file.type === "file" &&
+        !/(?:^|\/)(?:\.env[^/]*|\.npmrc|\.pypirc|id_rsa|id_ed25519)(?:\/|$)/i.test(
+          file.path
+        ) &&
+        !/\.(?:pem|p12|pfx|key|keystore)$/i.test(file.path)
+    );
+    const currentPaths = new Set(projectFiles.map((file) => file.path));
+    for (const oldPath of runtimeTrackedPathsRef.current) {
+      if (!currentPaths.has(oldPath)) await removeRuntimeEntry(oldPath);
+    }
+    for (const file of projectFiles) {
+      await syncRuntimeFile(file.path, file.content ?? "");
+    }
+    runtimeTrackedPathsRef.current = currentPaths;
+  }, [projectId, removeRuntimeEntry, syncRuntimeFile, workspaceId]);
+
   const refreshAfterAgent = React.useCallback(async () => {
     await refreshFiles();
     if (!workspaceId || !projectId) return;
+    try {
+      await syncPersistedFilesToRuntime();
+    } catch (syncError) {
+      setError(
+        syncError instanceof Error
+          ? `AI changes were saved, but runtime sync failed: ${syncError.message}`
+          : "AI changes were saved, but runtime sync failed."
+      );
+    }
 
     const cleanTabs = tabs.filter((tab) => tab.content === tab.savedContent);
     const refreshedTabs = await Promise.all(
@@ -635,7 +1128,7 @@ export function ProjectWorkbench({
         };
       })
     );
-  }, [projectId, refreshFiles, tabs, workspaceId]);
+  }, [projectId, refreshFiles, syncPersistedFilesToRuntime, tabs, workspaceId]);
 
   React.useEffect(() => {
     const handleAgentFinished = () => {
@@ -649,15 +1142,275 @@ export function ProjectWorkbench({
       );
   }, [refreshAfterAgent]);
 
+  const currentPreviewRoute =
+    previewRoute.projectId === projectId ? previewRoute.path : "/";
+  const selectedPreviewPort = ports.find(
+    (port) => port.url === previewUrl
+  )?.port;
+  const runtimePreviewAddress = React.useMemo(() => {
+    if (!previewUrl) return "";
+    const url = new URL(currentPreviewRoute, previewUrl);
+    return url.toString();
+  }, [currentPreviewRoute, previewUrl]);
+  const handlePreviewNavigation = React.useCallback(
+    (event: React.FormEvent<HTMLFormElement>) => {
+      event.preventDefault();
+      const isStaticProject = projectCategory === "static";
+      if (!previewUrl && !isStaticProject) {
+        setPreviewAddressError("Run the project before navigating preview routes.");
+        return;
+      }
+
+      try {
+        const baseUrl = new URL(
+          previewUrl ?? "http://devsync-static-preview.local/"
+        );
+        const targetUrl = new URL(
+          previewAddressDraft ?? currentPreviewRoute,
+          baseUrl
+        );
+        if (
+          targetUrl.origin !== baseUrl.origin ||
+          targetUrl.username ||
+          targetUrl.password
+        ) {
+          throw new Error("The address must stay on the running preview.");
+        }
+
+        setPreviewRoute({
+          projectId: projectId ?? null,
+          path: `${targetUrl.pathname}${targetUrl.search}${targetUrl.hash}`,
+        });
+        if (isStaticProject) setPreviewLoading(true);
+        setPreviewAddressDraft(null);
+        setPreviewAddressError(null);
+      } catch {
+        setPreviewAddressError(
+          "Enter a route on this preview, such as /dashboard."
+        );
+      }
+    },
+    [
+      currentPreviewRoute,
+      previewAddressDraft,
+      previewUrl,
+      projectCategory,
+      projectId,
+    ]
+  );
+
   const handleRefreshPreview = React.useCallback(async () => {
-    setPreviewLoading(true);
+    setPreviewAddressError(null);
     await buildPreview();
-    setPreviewLoading(false);
   }, [buildPreview]);
+
+  const handlePortChange = React.useCallback(() => {
+    const port = Number(previewPortDraft.trim());
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      setPreviewAddressError("Enter a valid port number between 1 and 65535.");
+      return;
+    }
+    if (!ports.some((availablePort) => availablePort.port === port)) {
+      setPreviewAddressError(
+        `Port ${port} is not currently available in the WebContainer preview.`
+      );
+      return;
+    }
+    selectPreviewPort(port);
+    setPreviewPortDraft("");
+    setPreviewAddressError(null);
+  }, [ports, previewPortDraft, selectPreviewPort]);
+
+  const handleOpenPreview = React.useCallback(() => {
+    if (!previewUrl) return;
+
+    let targetUrl: URL;
+    try {
+      targetUrl = new URL(runtimePreviewAddress);
+    } catch {
+      setPreviewAddressError("The preview URL is invalid.");
+      return;
+    }
+    if (targetUrl.protocol !== "http:" && targetUrl.protocol !== "https:") {
+      setPreviewAddressError("The preview URL must use HTTP or HTTPS.");
+      return;
+    }
+
+    const previewWindow = window.open("about:blank", "_blank");
+    if (!previewWindow) {
+      setPreviewAddressError("Allow pop-ups to open the preview in a new tab.");
+      return;
+    }
+
+    previewWindow.opener = null;
+    previewWindow.document.title = `${projectName ?? "Project"} Preview`;
+    previewWindow.document.documentElement.style.height = "100%";
+    previewWindow.document.body.style.height = "100%";
+    previewWindow.document.body.style.margin = "0";
+
+    const iframe = previewWindow.document.createElement("iframe");
+    iframe.title = "WebContainer application preview";
+    iframe.src = targetUrl.toString();
+    iframe.setAttribute(
+      "sandbox",
+      "allow-scripts allow-same-origin allow-forms allow-popups"
+    );
+    iframe.style.border = "0";
+    iframe.style.height = "100%";
+    iframe.style.width = "100%";
+    previewWindow.document.body.append(iframe);
+    setPreviewAddressError(null);
+  }, [previewUrl, projectName, runtimePreviewAddress]);
 
   const clearConsole = React.useCallback(() => {
     setConsoleMessages([]);
   }, []);
+  const clearBrowserConsole = React.useCallback(() => {
+    setBrowserConsoleMessages([]);
+  }, []);
+  const createTerminal = React.useCallback(() => {
+    const id = nextTerminalIdRef.current++;
+    setTerminalState((current) => ({
+      terminals: [...current.terminals, { id }],
+      activeTerminalId: id,
+    }));
+  }, []);
+  const deleteActiveTerminal = React.useCallback(() => {
+    const activeId = terminalState.activeTerminalId;
+    if (activeId === null) return;
+
+    setTerminalState((current) => {
+      const activeIndex = current.terminals.findIndex(
+        (terminal) => terminal.id === activeId
+      );
+      if (activeIndex === -1) return current;
+
+      const terminals = current.terminals.filter(
+        (terminal) => terminal.id !== activeId
+      );
+      const nextActive =
+        terminals[Math.max(0, activeIndex - 1)]?.id ?? null;
+      return {
+        terminals,
+        activeTerminalId:
+          current.activeTerminalId === activeId
+            ? nextActive
+            : current.activeTerminalId,
+      };
+    });
+  }, [terminalState.activeTerminalId]);
+
+  const handleRunProject = React.useCallback(async () => {
+    if (!workspaceId || !projectId) return;
+    clearConsole();
+    clearBrowserConsole();
+    setError(null);
+    setPreviewError(null);
+    setPreviewLoading(true);
+    try {
+      const response = await fetch(
+        `${projectApi(workspaceId, projectId)}/files?includeContent=true`
+      );
+      if (!response.ok) {
+        throw new Error(await getErrorMessage(response, "Failed to load project files"));
+      }
+      const body = (await response.json()) as {
+        flatFiles?: ProjectFileResponse[];
+      };
+      const flatFiles = body.flatFiles ?? [];
+      const hasPackageJson = flatFiles.some(
+        (file) => file.type === "file" && file.path === "/package.json"
+      );
+      setActiveFileId(PREVIEW_TAB_ID);
+
+      const entries = flatFiles
+        .filter((file) => file.type === "file")
+        .map((file) => ({
+          path: file.path,
+          type: "file" as const,
+          content: file.content ?? "",
+        }));
+      runtimeTrackedPathsRef.current = new Set(
+        entries
+          .filter(
+            (entry) =>
+              !/(?:^|\/)(?:\.env[^/]*|\.npmrc|\.pypirc|id_rsa|id_ed25519)(?:\/|$)/i.test(
+                entry.path
+              ) &&
+              !/\.(?:pem|p12|pfx|key|keystore)$/i.test(entry.path)
+          )
+          .map((entry) => entry.path)
+      );
+
+      if (projectCategory === "static") {
+        // Static site: build the iframe preview, but still boot the browser
+        // runtime so the project gets a terminal (no install, no dev server).
+        await buildPreview();
+        await bootAndRun(entries, runtimeConfig, {
+          install: false,
+          startDev: false,
+        });
+        runtimeProjectIdRef.current = projectId;
+        setRuntimeLoadedProjectId(projectId);
+        return;
+      }
+
+      if (!hasPackageJson) {
+        throw new Error(
+          `The ${projectCategory} project category requires a package.json to run.`
+        );
+      }
+
+      if (runtimeProjectIdRef.current === projectId) {
+        const restarted = await restartServer(runtimeConfig);
+        if (!restarted) {
+          await bootAndRun(entries, runtimeConfig, {
+            install: true,
+            startDev: true,
+          });
+        }
+      } else {
+        await bootAndRun(entries, runtimeConfig, {
+          install: true,
+          startDev: true,
+        });
+        runtimeProjectIdRef.current = projectId;
+      }
+      setRuntimeLoadedProjectId(projectId);
+    } catch (runError) {
+      const message =
+        runError instanceof Error ? runError.message : "Failed to run project";
+      setError(message);
+      setPreviewError(message);
+    } finally {
+      setPreviewLoading(false);
+    }
+  }, [
+    bootAndRun,
+    buildPreview,
+    clearBrowserConsole,
+    clearConsole,
+    projectId,
+    projectCategory,
+    restartServer,
+    runtimeConfig,
+    workspaceId,
+  ]);
+
+  const handleInstallDependencies = React.useCallback(async () => {
+    try {
+      const code = await installPackages();
+      if (code !== 0) {
+        throw new Error(`npm install exited with code ${code}`);
+      }
+    } catch (installError) {
+      setError(
+        installError instanceof Error
+          ? installError.message
+          : "Dependency installation failed"
+      );
+    }
+  }, [installPackages]);
 
   const openFile = React.useCallback(
     async (file: FileNode) => {
@@ -735,7 +1488,9 @@ export function ProjectWorkbench({
     const baseName = dialogName.trim();
     if (!baseName) return;
     const name =
-      dialogAction.kind === "create"
+      dialogAction.kind === "create" &&
+      dialogAction.type === "file" &&
+      newFileType
         ? baseName.endsWith(`.${newFileType}`)
           ? baseName
           : `${baseName}.${newFileType}`
@@ -745,7 +1500,7 @@ export function ProjectWorkbench({
       dialogAction.type === "file" &&
       !isSupportedFile(name)
     ) {
-      setError("Only .html, .css, and .js files can be created.");
+      setError("This file type is not supported by the editor.");
       return;
     }
 
@@ -778,6 +1533,7 @@ export function ProjectWorkbench({
       const body = (await response.json()) as { file: ProjectFileResponse };
       setDialogAction(null);
       await refreshFiles();
+      await syncPersistedFilesToRuntime();
       if (dialogAction.kind === "create" && dialogAction.type === "file") {
         await openFile(body.file);
       } else if (dialogAction.kind === "rename") {
@@ -822,13 +1578,26 @@ export function ProjectWorkbench({
       if (!response.ok) {
         throw new Error(await getErrorMessage(response, "Failed to delete file"));
       }
-      setTabs((current) => current.filter((tab) => tab.id !== file.id));
+      const deletedTabIds = new Set(
+        tabs
+          .filter(
+            (tab) =>
+              tab.id === file.id ||
+              (file.type === "folder" &&
+                tab.path.startsWith(`${file.path.replace(/\/$/, "")}/`))
+          )
+          .map((tab) => tab.id)
+      );
+      setTabs((current) =>
+        current.filter((tab) => !deletedTabIds.has(tab.id))
+      );
       setActiveFileId((current) =>
-        current === file.id
-          ? tabs.filter((tab) => tab.id !== file.id).at(-1)?.id ?? null
+        current && deletedTabIds.has(current)
+          ? tabs.find((tab) => !deletedTabIds.has(tab.id))?.id ?? null
           : current
       );
       await refreshFiles();
+      await syncPersistedFilesToRuntime();
     } catch (deleteError) {
       setError(
         deleteError instanceof Error ? deleteError.message : "Failed to delete file"
@@ -866,58 +1635,38 @@ export function ProjectWorkbench({
               Explorer
             </span>
             <div className="flex items-center gap-0.5">
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    className="size-6"
-                    aria-label="New file"
-                  >
-                    <FilePlus className="size-3.5" />
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="start">
-                  <DropdownMenuLabel>New file</DropdownMenuLabel>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem
-                    onClick={() => {
-                      setNewFileType("html");
-                      showFileDialog({
-                        kind: "create",
-                        type: "file",
-                        parentId: selectedFolderId ?? rootFolder?.id ?? null,
-                      });
-                    }}
-                  >
-                    HTML file (.html)
-                  </DropdownMenuItem>
-                  <DropdownMenuItem
-                    onClick={() => {
-                      setNewFileType("css");
-                      showFileDialog({
-                        kind: "create",
-                        type: "file",
-                        parentId: selectedFolderId ?? rootFolder?.id ?? null,
-                      });
-                    }}
-                  >
-                    CSS file (.css)
-                  </DropdownMenuItem>
-                  <DropdownMenuItem
-                    onClick={() => {
-                      setNewFileType("js");
-                      showFileDialog({
-                        kind: "create",
-                        type: "file",
-                        parentId: selectedFolderId ?? rootFolder?.id ?? null,
-                      });
-                    }}
-                  >
-                    JavaScript file (.js)
-                  </DropdownMenuItem>
-                </DropdownMenuContent>
-              </DropdownMenu>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                className="size-6"
+                aria-label="New file"
+                onClick={() => {
+                  setNewFileType("");
+                  showFileDialog({
+                    kind: "create",
+                    type: "file",
+                    parentId: selectedFolderId ?? rootFolder?.id ?? null,
+                  });
+                }}
+              >
+                <FilePlus className="size-3.5" />
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                className="size-6"
+                aria-label="New folder"
+                onClick={() => {
+                  setNewFileType("");
+                  showFileDialog({
+                    kind: "create",
+                    type: "folder",
+                    parentId: selectedFolderId ?? rootFolder?.id ?? null,
+                  });
+                }}
+              >
+                <FolderPlus className="size-3.5" />
+              </Button>
               <Button
                 variant="ghost"
                 size="icon-sm"
@@ -930,9 +1679,9 @@ export function ProjectWorkbench({
               </Button>
             </div>
           </div>
-          {error ? (
+          {displayedError ? (
             <p role="alert" className="border-b border-destructive/30 bg-destructive/10 px-3 py-2 text-[11px] text-destructive">
-              {error}
+              {displayedError}
             </p>
           ) : null}
           <ScrollArea className="min-h-0 flex-1">
@@ -1051,15 +1800,65 @@ export function ProjectWorkbench({
             )}
           </div>
           <div className="ml-auto flex shrink-0 items-center gap-1">
+            <span
+              className={`hidden rounded-full px-2 py-1 text-[10px] sm:inline ${
+                runtimeStatus === "error" || runtimeStatus === "unsupported"
+                  ? "bg-destructive/15 text-destructive"
+                  : runtimeStatus === "running"
+                    ? "bg-emerald-500/15 text-emerald-400"
+                    : "bg-muted text-muted-foreground"
+              }`}
+              role="status"
+            >
+              {runtimeStatus === "unsupported"
+                ? "Runtime unsupported"
+                : runtimeStatus === "error"
+                  ? "Runtime error"
+                  : runtimeStatus === "installing"
+                    ? "Installing"
+                    : runtimeStatus === "booting"
+                      ? "Starting runtime"
+                      : runtimeStatus === "mounting"
+                        ? "Loading files"
+                        : runtimeStatus === "starting"
+                          ? "Starting server"
+                        : runtimeStatus === "running"
+                          ? "Running"
+                          : runtimeStatus}
+            </span>
+            {runtimeLoadedProjectId === projectId &&
+            (runtimeStatus === "ready" || runtimeStatus === "running") ? (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => void handleInstallDependencies()}
+                title="Install dependencies in this browser runtime"
+              >
+                Install
+              </Button>
+            ) : null}
+            {runtimeStatus === "running" || runtimeStatus === "starting" ? (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={stopServer}
+                title="Stop development server"
+              >
+                Stop
+              </Button>
+            ) : null}
             <Button
               variant="default"
               size="sm"
-              onClick={() => {
-                clearConsole();
-                void handleRefreshPreview();
-                setActiveFileId(PREVIEW_TAB_ID);
-              }}
-              disabled={false}
+              onClick={() => void handleRunProject()}
+              disabled={
+                loading ||
+                !projectName ||
+                runtimeStatus === "booting" ||
+                runtimeStatus === "mounting" ||
+                runtimeStatus === "installing" ||
+                runtimeStatus === "starting"
+              }
               title="Run / Show preview"
             >
               <Play className="size-3.5 mr-1.5" />
@@ -1068,9 +1867,9 @@ export function ProjectWorkbench({
           </div>
         </div>
 
-        {error ? (
+        {displayedError ? (
           <p role="alert" className="border-b border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-            {error}
+            {displayedError}
           </p>
         ) : null}
 
@@ -1078,32 +1877,129 @@ export function ProjectWorkbench({
           {activeFileId === PREVIEW_TAB_ID ? (
             <div className="flex h-full flex-col min-w-0">
               <div className="flex h-9 shrink-0 items-center justify-between border-b border-border bg-card/50 px-3 text-xs">
-                <span className="font-medium text-foreground">Browser Output</span>
-                <div className="flex items-center gap-1">
+                <span className="flex shrink-0 items-center gap-1.5 font-medium text-foreground">
+                  <span className="size-2 rounded-full bg-green-500" />
+                  Live Preview
+                </span>
+                <form
+                  className="flex min-w-0 flex-1 items-center gap-1 px-2"
+                  onSubmit={handlePreviewNavigation}
+                >
+                  <Input
+                    type="text"
+                    aria-label="Preview port"
+                    placeholder="port"
+                    className="h-7 w-[56px] font-mono text-[11px] px-1.5"
+                    value={
+                      previewPortDraft ||
+                      (selectedPreviewPort ? String(selectedPreviewPort) : "")
+                    }
+                    onChange={(event) => setPreviewPortDraft(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        handlePortChange();
+                      }
+                    }}
+                  />
                   <Button
+                    type="button"
                     variant="ghost"
                     size="icon-sm"
-                    onClick={() => {
-                      void handleRefreshPreview();
-                    }}
+                    onClick={() => void handlePortChange()}
+                    disabled={previewLoading}
+                    title="Go to port"
+                  >
+                    <Search className="size-3.5" />
+                  </Button>
+                  <Input
+                    aria-label="Preview address"
+                    autoComplete="off"
+                    className="h-7 min-w-0 flex-1 font-mono text-[11px]"
+                    onChange={(event) =>
+                      setPreviewAddressDraft(event.target.value)
+                    }
+                    placeholder={
+                      projectCategory === "static"
+                        ? "Enter a page, such as /about.html"
+                        : previewUrl
+                          ? "Enter a route, such as /dashboard"
+                          : "Run the project to access routes"
+                    }
+                    spellCheck={false}
+                    value={
+                      previewAddressDraft ??
+                      (previewUrl
+                        ? currentPreviewRoute
+                        : projectCategory === "static"
+                          ? currentPreviewRoute
+                          : "")
+                    }
+                  />
+                  <Button
+                    type="submit"
+                    size="sm"
+                    variant="secondary"
+                    className="h-7 px-2"
+                  >
+                    Go
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    onClick={() => void handleRefreshPreview()}
                     disabled={previewLoading}
                     title="Refresh preview"
                   >
                     <RefreshCw className="size-3.5" />
                   </Button>
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    onClick={() => {
-                      if (previewBlobUrlRef.current) {
-                        window.open(previewBlobUrlRef.current, "_blank", "noopener,noreferrer");
-                      }
-                    }}
-                    disabled={!previewHtml || previewLoading}
-                    title="Open in new tab"
-                  >
-                    <ExternalLink className="size-3.5" />
-                  </Button>
+                </form>
+                <div className="flex shrink-0 items-center gap-1">
+                  {previewUrl && ports.length > 1 ? (
+                    <select
+                      aria-label="Preview port"
+                      value={previewUrl}
+                      onChange={(event) => {
+                        const selected = ports.find(
+                          (port) => port.url === event.target.value
+                        );
+                        if (selected) {
+                          selectPreviewPort(selected.port);
+                          setPreviewPortDraft("");
+                          setPreviewAddressError(null);
+                        }
+                      }}
+                      className="h-7 max-w-36 rounded border border-border bg-background px-1.5 text-[11px]"
+                    >
+                      {ports.map((port) => (
+                        <option key={port.port} value={port.url}>
+                          Port {port.port}
+                        </option>
+                      ))}
+                    </select>
+                  ) : null}
+                  {previewUrl ? (
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      onClick={handleOpenPreview}
+                      title="Open in new tab"
+                      aria-label="Open preview in new tab"
+                    >
+                      <ExternalLink className="size-3.5" />
+                    </Button>
+                  ) : (
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      disabled
+                      title="Open in new tab"
+                      aria-label="Open preview in new tab"
+                    >
+                      <ExternalLink className="size-3.5" />
+                    </Button>
+                  )}
                   <Button
                     variant="ghost"
                     size="icon-sm"
@@ -1116,13 +2012,36 @@ export function ProjectWorkbench({
                   </Button>
                 </div>
               </div>
+              {previewAddressError ? (
+                <p
+                  className="border-b border-destructive/30 bg-destructive/10 px-3 py-1 text-[11px] text-destructive"
+                  role="alert"
+                >
+                  {previewAddressError}
+                </p>
+              ) : null}
               <div className="flex-1 min-h-0 relative overflow-hidden">
-                <Preview
-                  html={previewHtml}
-                  isLoading={previewLoading}
-                  error={previewError}
-                  onRefresh={handleRefreshPreview}
-                />
+                {previewUrl ? (
+                  <iframe
+                    id="devsync-runtime-preview"
+                    src={runtimePreviewAddress}
+                    className="h-full w-full border-0 bg-white"
+                    style={{ colorScheme: "light" }}
+                    sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+                    title="WebContainer application preview"
+                  />
+                ) : (
+                  <Preview
+                    html={previewHtml}
+                    isLoading={
+                      previewLoading ||
+                      (runtimeLoadedProjectId === projectId &&
+                        runtimeStatus === "starting")
+                    }
+                    error={previewError ?? runtimeError}
+                    frameRef={staticPreviewFrameRef}
+                  />
+                )}
               </div>
             </div>
           ) : activeTab ? (
@@ -1135,6 +2054,9 @@ export function ProjectWorkbench({
               onMount={(editor, monaco) => {
                 const model = editor.getModel();
                 if (!model) return undefined;
+                editorRef.current = editor;
+                editorModelRef.current = model;
+                setEditorReady(true);
 
                 const disposable = monaco.languages.registerCompletionItemProvider(
                   ["html", "javascript", "typescript", "css", "json", "text", "plaintext"],
@@ -1235,9 +2157,15 @@ export function ProjectWorkbench({
                 return () => {
                   disposable.dispose();
                   autoCloseDisposable.dispose();
+                  collabBindingCleanupRef.current?.();
+                  collabBindingCleanupRef.current = null;
+                  editorRef.current = null;
+                  editorModelRef.current = null;
+                  setEditorReady(false);
                 };
               }}
               options={{
+                readOnly,
                 automaticLayout: true,
                 fontFamily: "var(--font-mono)",
                 fontSize: 13,
@@ -1251,7 +2179,7 @@ export function ProjectWorkbench({
                   insertMode: "insert",
                 },
                 parameterHints: { enabled: true },
-                hover: { enabled: "on" },
+                hover: { enabled: true },
               }}
             />
           ) : (
@@ -1265,37 +2193,185 @@ export function ProjectWorkbench({
           )}
         </div>
 
-        {bottomPanelOpen ? (
-          <section className="flex h-48 shrink-0 flex-col border-t border-border bg-card">
+        <section
+          hidden={!bottomPanelOpen}
+          className="flex h-52 shrink-0 flex-col border-t border-border bg-card overflow-hidden"
+        >
             <div className="flex items-center justify-between border-b border-border px-2.5 py-1">
-              <div className="flex items-center gap-1.5">
-                <Terminal className="size-3.5 text-primary" />
-                <span className="text-[11px] font-medium text-foreground">Console</span>
+              <div className="flex items-center gap-1">
+                {(["terminal", "console", "browser-console"] as const).map(
+                  (tab) => (
+                  <button
+                    key={tab}
+                    type="button"
+                    className={`rounded px-2 py-1 text-[11px] capitalize ${
+                      bottomPanelTab === tab
+                        ? "bg-accent text-foreground"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`}
+                    onClick={() => {
+                      if (tab === "terminal") setTerminalPanelMounted(true);
+                      setBottomPanelTab(tab);
+                    }}
+                  >
+                    {tab === "browser-console" ? "Browser Console" : tab}
+                  </button>
+                  )
+                )}
               </div>
               <div className="flex items-center gap-1">
+                {bottomPanelTab === "console" ||
+                bottomPanelTab === "browser-console" ? (
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    className="size-6"
+                    onClick={
+                      bottomPanelTab === "browser-console"
+                        ? clearBrowserConsole
+                        : clearConsole
+                    }
+                    title="Clear console"
+                  >
+                    <Trash2 className="size-3.5" />
+                  </Button>
+                ) : null}
                 <Button
                   variant="ghost"
                   size="icon-sm"
                   className="size-6"
-                  onClick={clearConsole}
-                  title="Clear console"
-                >
-                  <Trash2 className="size-3.5" />
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  className="size-6"
-                  aria-label="Close bottom panel"
+                  aria-label="Minimize bottom panel"
+                  title="Minimize bottom panel"
                   onClick={toggleBottomPanel}
                 >
                   <X className="size-3.5" />
                 </Button>
               </div>
             </div>
-            <ConsoleOutput messages={consoleMessages} />
+            <div
+              className="flex min-h-0 flex-1 overflow-hidden"
+              hidden={bottomPanelTab !== "terminal"}
+            >
+              {terminalPanelMounted ? (
+                <>
+                  <div className="relative min-w-0 flex-1 overflow-hidden">
+                    {terminalState.activeTerminalId === null ? (
+                      <div className="flex h-full items-center px-4 font-mono text-xs text-muted-foreground">
+                        No terminal is open. Create one to start a shell.
+                      </div>
+                    ) : !webcontainer ? (
+                      <div className="flex h-full items-center px-4 font-mono text-xs text-muted-foreground">
+                        {runtimeError ??
+                          (runtimeStatus === "booting"
+                            ? "Starting the browser runtime..."
+                            : "Click Run to mount the project and start its browser runtime.")}
+                      </div>
+                    ) : !projectName ? (
+                      <div className="flex h-full items-center px-4 font-mono text-xs text-muted-foreground">
+                        Loading project details...
+                      </div>
+                    ) : (
+                      terminalState.terminals.map((terminal) => {
+                        const isActive =
+                          bottomPanelOpen &&
+                          bottomPanelTab === "terminal" &&
+                          terminalState.activeTerminalId === terminal.id;
+                        return (
+                          <div
+                            key={`${terminal.id}:${projectName}`}
+                            className="absolute inset-0 overflow-hidden"
+                            hidden={!isActive}
+                          >
+                            <WebContainerTerminal
+                              webcontainer={webcontainer}
+                              projectName={projectName}
+                              isActive={isActive}
+                              className="min-h-0 flex-1"
+                            />
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                  <aside className="flex w-40 shrink-0 flex-col border-l border-border bg-background/40">
+                    <div className="flex h-9 shrink-0 items-center justify-between border-b border-border px-2">
+                      <span className="text-[11px] font-medium text-muted-foreground">
+                        Terminals
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          className="size-6"
+                          aria-label="Create terminal"
+                          title="Create terminal"
+                          onClick={createTerminal}
+                        >
+                          <Plus className="size-3.5" />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          className="size-6"
+                          aria-label="Delete active terminal"
+                          title="Delete active terminal"
+                          disabled={terminalState.activeTerminalId === null}
+                          onClick={deleteActiveTerminal}
+                        >
+                          <Trash2 className="size-3.5" />
+                        </Button>
+                      </div>
+                    </div>
+                    <div
+                      className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto p-1"
+                      role="tablist"
+                      aria-label="Project terminals"
+                    >
+                      {terminalState.terminals.map((terminal) => (
+                        <button
+                          key={terminal.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={
+                            terminalState.activeTerminalId === terminal.id
+                          }
+                          className={`w-full rounded px-2 py-1.5 text-left text-[11px] ${
+                            terminalState.activeTerminalId === terminal.id
+                              ? "bg-accent text-foreground"
+                              : "text-muted-foreground hover:bg-accent/50 hover:text-foreground"
+                          }`}
+                          onClick={() =>
+                            setTerminalState((current) => ({
+                              ...current,
+                              activeTerminalId: terminal.id,
+                            }))
+                          }
+                        >
+                          Terminal {terminal.id}
+                        </button>
+                      ))}
+                      {terminalState.terminals.length === 0 ? (
+                        <p className="px-2 py-2 text-[11px] text-muted-foreground">
+                          No terminals
+                        </p>
+                      ) : null}
+                    </div>
+                  </aside>
+                </>
+              ) : null}
+            </div>
+            {bottomPanelTab === "browser-console" ? (
+              <ConsoleOutput
+                messages={browserConsoleMessages}
+                emptyMessage="No frontend browser logs yet."
+              />
+            ) : bottomPanelTab === "console" ? (
+              <ConsoleOutput
+                messages={consoleMessages}
+                emptyMessage="No preview or runtime output yet."
+              />
+            ) : null}
           </section>
-        ) : null}
       </main>
 
       <Dialog

@@ -9,6 +9,7 @@ import { canInviteMembers, canRevokeInvitations } from "@/lib/rbac";
 import { z } from "zod";
 import { randomBytes } from "node:crypto";
 import { WorkspaceRole } from "@/types/domain";
+import type mongoose from "mongoose";
 
 const createInvitationSchema = z.object({
   email: z.string().trim().email().transform((email) => email.toLowerCase()),
@@ -17,9 +18,22 @@ const createInvitationSchema = z.object({
   expiresInDays: z.number().int().positive().max(30).default(7),
 });
 
+type LeanWorkspaceDoc = {
+  _id: mongoose.Types.ObjectId;
+  name: string;
+  slug: string;
+  memberIds?: mongoose.Types.ObjectId[];
+};
+
+type LeanMembershipDoc = {
+  role: string;
+  userId: mongoose.Types.ObjectId;
+  workspaceId: mongoose.Types.ObjectId;
+};
+
 interface WorkspaceInvitationContext {
-  workspace: { _id: any; name: string; slug: string; memberIds?: any[] } | null;
-  membership: { role: string; userId: any; workspaceId: any } | null;
+  workspace: LeanWorkspaceDoc | null;
+  membership: LeanMembershipDoc | null;
   errorResponse?: NextResponse;
 }
 
@@ -30,7 +44,7 @@ async function getWorkspaceInvitationContext(
   try {
     await connectToDatabase();
 
-    const workspace = await WorkspaceModel.findById(workspaceId).lean();
+    const workspace = await WorkspaceModel.findById(workspaceId).lean<LeanWorkspaceDoc | null>();
     if (!workspace) {
       return {
         workspace: null,
@@ -45,7 +59,7 @@ async function getWorkspaceInvitationContext(
     const membership = await MembershipModel.findOne({
       userId,
       workspaceId: workspace._id,
-    }).lean();
+    }).lean<LeanMembershipDoc | null>();
 
     if (!membership) {
       return {
@@ -59,7 +73,7 @@ async function getWorkspaceInvitationContext(
     }
 
     return { workspace, membership };
-  } catch (error) {
+  } catch {
     return {
       workspace: null,
       membership: null,
@@ -83,7 +97,7 @@ export async function GET(
   if (errorResponse) return errorResponse;
 
   const { workspaceId } = await params;
-  const { workspace, membership, errorResponse: ctxError } =
+  const { membership, errorResponse: ctxError } =
     await getWorkspaceInvitationContext(workspaceId, user.id);
 
   if (ctxError) return ctxError;
@@ -99,16 +113,16 @@ export async function GET(
     await connectToDatabase();
 
       interface PopulatedUser {
-        _id: any;
+        _id: mongoose.Types.ObjectId;
         name: string;
         email: string;
       }
 
       interface PopulatedInvitation {
-        _id: any;
-        workspaceId: any;
-        groupId?: any;
-        projectId?: any;
+        _id: mongoose.Types.ObjectId;
+        workspaceId: mongoose.Types.ObjectId;
+        groupId?: mongoose.Types.ObjectId;
+        projectId?: mongoose.Types.ObjectId;
         scope: string;
         email: string;
         role: string;
@@ -173,7 +187,7 @@ export async function POST(
   if (errorResponse) return errorResponse;
 
   const { workspaceId } = await params;
-  const { workspace, membership, errorResponse: ctxError } =
+  const { membership, errorResponse: ctxError } =
     await getWorkspaceInvitationContext(workspaceId, user.id);
 
   if (ctxError) return ctxError;

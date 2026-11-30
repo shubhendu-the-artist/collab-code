@@ -9,27 +9,51 @@ import "@xterm/xterm/css/xterm.css";
 
 interface WebContainerTerminalProps {
   webcontainer: WebContainer | null;
+  projectName?: string;
+  isActive?: boolean;
   initialCwd?: string;
   onProcessExit?: (exitCode: number) => void;
   className?: string;
 }
 
-export function WebContainerTerminal({
-  webcontainer,
-  initialCwd = "/project",
-  onProcessExit,
-  className = "",
-}: WebContainerTerminalProps) {
+export interface WebContainerTerminalHandle {
+  runCommand: (
+    command: string,
+    args?: string[],
+    options?: { cwd?: string; env?: Record<string, string> }
+  ) => Promise<void>;
+  startShell: () => Promise<void>;
+  clear: () => void;
+  reset: () => void;
+  focus: () => void;
+  sendCtrlC: () => void;
+}
+
+export const WebContainerTerminal = React.forwardRef<
+  WebContainerTerminalHandle,
+  WebContainerTerminalProps
+>(function WebContainerTerminal(
+  {
+    webcontainer,
+    projectName,
+    isActive = true,
+    initialCwd = "/",
+    onProcessExit,
+    className = "",
+  },
+  ref
+) {
   const terminalRef = React.useRef<HTMLDivElement>(null);
   const xtermRef = React.useRef<Terminal | null>(null);
   const fitAddonRef = React.useRef<FitAddon | null>(null);
   const currentProcessRef = React.useRef<WebContainerProcess | null>(null);
-  const outputReaderRef = React.useRef<ReadableStreamDefaultReader<Uint8Array> | null>(null);
-  const [isInitialized, setIsInitialized] = React.useState(false);
+  const outputReaderRef =
+    React.useRef<ReadableStreamDefaultReader<string> | null>(null);
+  const inputWriterRef =
+    React.useRef<WritableStreamDefaultWriter<string> | null>(null);
 
-  const initializeTerminal = React.useCallback(() => {
-    if (!terminalRef.current || isInitialized) return;
-
+  React.useEffect(() => {
+    if (!terminalRef.current) return;
     const xterm = new Terminal({
       cursorBlink: true,
       fontFamily: '"JetBrains Mono", "Fira Code", "Cascadia Code", monospace',
@@ -71,33 +95,35 @@ export function WebContainerTerminal({
     xterm.loadAddon(webLinksAddon);
 
     xterm.open(terminalRef.current);
+    xterm.focus();
     fitAddon.fit();
 
     xtermRef.current = xterm;
     fitAddonRef.current = fitAddon;
 
-    xterm.onKey(({ key }) => {
-      if (currentProcessRef.current) {
-        const writer = currentProcessRef.current.input.getWriter();
-        writer.write(`${key}\r`);
-        writer.releaseLock();
-      }
-    });
-
     xterm.onData((data) => {
-      if (currentProcessRef.current) {
-        const writer = currentProcessRef.current.input.getWriter();
-        writer.write(data);
-        writer.releaseLock();
+      const writer = inputWriterRef.current;
+      if (writer) {
+        void writer.write(data).catch((error: unknown) => {
+          if (error instanceof Error) {
+            console.error("Terminal input error:", error);
+          }
+        });
       }
     });
 
     const handleResize = () => {
+      if (!terminalRef.current?.offsetWidth || !terminalRef.current.offsetHeight) {
+        return;
+      }
       fitAddon.fit();
+      currentProcessRef.current?.resize({
+        cols: xterm.cols,
+        rows: xterm.rows,
+      });
     };
 
     window.addEventListener("resize", handleResize);
-    setIsInitialized(true);
 
     return () => {
       window.removeEventListener("resize", handleResize);
@@ -105,24 +131,39 @@ export function WebContainerTerminal({
         currentProcessRef.current.kill();
         currentProcessRef.current = null;
       }
+      if (inputWriterRef.current) {
+        inputWriterRef.current.releaseLock();
+        inputWriterRef.current = null;
+      }
       if (outputReaderRef.current) {
-        outputReaderRef.current.cancel();
+        void outputReaderRef.current.cancel();
         outputReaderRef.current = null;
       }
       xterm.dispose();
       xtermRef.current = null;
       fitAddonRef.current = null;
-      setIsInitialized(false);
     };
-  }, [isInitialized]);
+  }, []);
 
   React.useEffect(() => {
-    initializeTerminal();
-  }, [initializeTerminal]);
+    if (!isActive) return;
+    const frame = window.requestAnimationFrame(() => {
+      const terminal = xtermRef.current;
+      const fitAddon = fitAddonRef.current;
+      if (!terminal || !fitAddon || !terminalRef.current?.offsetWidth) return;
+      fitAddon.fit();
+      currentProcessRef.current?.resize({
+        cols: terminal.cols,
+        rows: terminal.rows,
+      });
+      terminal.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [isActive]);
 
   const readProcessOutput = React.useCallback(async (process: WebContainerProcess, xterm: Terminal) => {
-    const reader = process.output.getReader() as ReadableStreamDefaultReader<string>;
-    outputReaderRef.current = reader as unknown as ReadableStreamDefaultReader<Uint8Array> | null;
+    const reader = process.output.getReader();
+    outputReaderRef.current = reader;
     try {
       while (true) {
         const { done, value } = await reader.read();
@@ -134,7 +175,10 @@ export function WebContainerTerminal({
         console.error("Output stream error:", err);
       }
     } finally {
-      outputReaderRef.current = null;
+      reader.releaseLock();
+      if (outputReaderRef.current === reader) {
+        outputReaderRef.current = null;
+      }
     }
   }, []);
 
@@ -146,29 +190,59 @@ export function WebContainerTerminal({
 
       if (currentProcessRef.current) {
         currentProcessRef.current.kill();
+        currentProcessRef.current = null;
+      }
+      if (inputWriterRef.current) {
+        inputWriterRef.current.releaseLock();
+        inputWriterRef.current = null;
       }
       if (outputReaderRef.current) {
-        outputReaderRef.current.cancel();
+        void outputReaderRef.current.cancel();
       }
 
       xtermRef.current.writeln(`\r\n$ ${command} ${args.join(" ")}\r`);
 
       try {
-        const spawnedProcess: WebContainerProcess = await webcontainer.spawn(command, args, {
-          cwd: commandCwd,
-          env: { ...process.env, ...env, TERM: "xterm-256color", COLUMNS: String(xtermRef.current.cols), ROWS: String(xtermRef.current.rows) },
-        });
+        const spawnedProcess: WebContainerProcess = await webcontainer.spawn(
+          command,
+          args,
+          {
+            cwd: commandCwd,
+            env: {
+              ...env,
+              TERM: "xterm-256color",
+              COLUMNS: String(xtermRef.current.cols),
+              ROWS: String(xtermRef.current.rows),
+            },
+            terminal: {
+              cols: xtermRef.current.cols,
+              rows: xtermRef.current.rows,
+            },
+          }
+        );
 
         currentProcessRef.current = spawnedProcess;
+        const inputWriter = spawnedProcess.input.getWriter();
+        inputWriterRef.current = inputWriter;
         readProcessOutput(spawnedProcess, xtermRef.current);
 
         const exitCode = await spawnedProcess.exit;
         onProcessExit?.(exitCode);
         xtermRef.current.writeln(`\r\n[Process exited with code ${exitCode}]`);
-        currentProcessRef.current = null;
+        if (currentProcessRef.current === spawnedProcess) {
+          currentProcessRef.current = null;
+        }
+        if (inputWriterRef.current === inputWriter) {
+          inputWriter.releaseLock();
+          inputWriterRef.current = null;
+        }
       } catch (error) {
         xtermRef.current.writeln(`\r\n[Error: ${error instanceof Error ? error.message : "Unknown error"}]`);
-        currentProcessRef.current = null;
+        if (currentProcessRef.current) {
+          currentProcessRef.current = null;
+        }
+        inputWriterRef.current?.releaseLock();
+        inputWriterRef.current = null;
       }
     },
     [webcontainer, initialCwd, onProcessExit, readProcessOutput]
@@ -176,30 +250,59 @@ export function WebContainerTerminal({
 
   const startShell = React.useCallback(async () => {
     if (!webcontainer || !xtermRef.current) return;
-
-    if (currentProcessRef.current) {
-      currentProcessRef.current.kill();
-    }
+    if (currentProcessRef.current) return;
     if (outputReaderRef.current) {
-      outputReaderRef.current.cancel();
+      void outputReaderRef.current.cancel();
     }
+
+    const shellName = projectName?.replace(/[\r\n\x00-\x1f\x7f]/g, "").trim();
+    const shellPrompt = shellName ? `${shellName} > ` : "jsh > ";
 
     try {
-      const spawnedProcess: WebContainerProcess = await webcontainer.spawn("bash", [], {
-        cwd: initialCwd,
-        env: { ...process.env, TERM: "xterm-256color", COLUMNS: String(xtermRef.current.cols), ROWS: String(xtermRef.current.rows) },
-      });
+      const spawnedProcess: WebContainerProcess = await webcontainer.spawn(
+        "jsh",
+        [],
+        {
+          cwd: initialCwd,
+          env: {
+            TERM: "xterm-256color",
+            COLUMNS: String(xtermRef.current.cols),
+            ROWS: String(xtermRef.current.rows),
+            PS1: shellPrompt,
+            HOSTNAME: shellName ?? "jsh",
+            USER: shellName ?? "root",
+            LOGNAME: shellName ?? "root",
+          },
+          terminal: {
+            cols: xtermRef.current.cols,
+            rows: xtermRef.current.rows,
+          },
+        }
+      );
 
       currentProcessRef.current = spawnedProcess;
+      const inputWriter = spawnedProcess.input.getWriter();
+      inputWriterRef.current = inputWriter;
       readProcessOutput(spawnedProcess, xtermRef.current);
 
       const exitCode = await spawnedProcess.exit;
       onProcessExit?.(exitCode);
-      currentProcessRef.current = null;
+      if (currentProcessRef.current === spawnedProcess) {
+        currentProcessRef.current = null;
+      }
+      if (inputWriterRef.current === inputWriter) {
+        inputWriter.releaseLock();
+        inputWriterRef.current = null;
+      }
     } catch (error) {
       xtermRef.current?.writeln(`\r\n[Error starting shell: ${error instanceof Error ? error.message : "Unknown error"}]`);
     }
-  }, [webcontainer, initialCwd, onProcessExit, readProcessOutput]);
+  }, [webcontainer, initialCwd, projectName, onProcessExit, readProcessOutput]);
+
+  React.useEffect(() => {
+    if (!webcontainer || !projectName?.trim()) return;
+    void startShell();
+  }, [projectName, startShell, webcontainer]);
 
   const clear = React.useCallback(() => {
     xtermRef.current?.clear();
@@ -214,23 +317,43 @@ export function WebContainerTerminal({
   }, []);
 
   const sendCtrlC = React.useCallback(() => {
-    if (currentProcessRef.current) {
-      const writer = currentProcessRef.current.input.getWriter();
-      writer.write("\x03");
-      writer.releaseLock();
-    }
+    if (inputWriterRef.current) void inputWriterRef.current.write("\x03");
   }, []);
 
-  return (
-    <div
-      ref={terminalRef}
-      className={`h-full w-full ${className}`}
-      style={{ minHeight: "200px", backgroundColor: "#0d1117" }}
-      tabIndex={0}
-      onClick={focus}
-    />
+  React.useImperativeHandle(
+    ref,
+    () => ({
+      runCommand,
+      startShell,
+      clear,
+      reset,
+      focus,
+      sendCtrlC,
+    }),
+    [runCommand, startShell, clear, reset, focus, sendCtrlC]
   );
-}
+
+  return (
+    <>
+      <style>{`
+        .terminal-up-shift .xterm-viewport {
+          transform: translateY(-18px);
+        }
+      `}</style>
+      <div
+        ref={terminalRef}
+        className={`terminal-up-shift h-full w-full ${className}`}
+        style={{
+          minHeight: 0,
+          backgroundColor: "#0d1117",
+          marginTop: "-8px",
+        }}
+        tabIndex={0}
+        onClick={focus}
+      />
+    </>
+  );
+});
 
 export interface TerminalActions {
   runCommand: (command: string, args?: string[], options?: { cwd?: string; env?: Record<string, string> }) => Promise<void>;

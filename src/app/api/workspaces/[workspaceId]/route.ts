@@ -9,6 +9,7 @@ import { GroupModel } from "@/models/group.model";
 import { InvitationModel } from "@/models/invitation.model";
 import { canManageWorkspace } from "@/lib/rbac";
 import { z } from "zod";
+import type mongoose from "mongoose";
 
 const updateWorkspaceSchema = z.object({
   name: z.string().trim().min(2).max(80).optional(),
@@ -24,9 +25,25 @@ const updateWorkspaceSchema = z.object({
     .optional(),
 });
 
+type LeanWorkspaceDoc = {
+  _id: mongoose.Types.ObjectId;
+  name: string;
+  slug: string;
+  description?: string;
+  settings: Record<string, unknown>;
+  memberIds?: mongoose.Types.ObjectId[];
+  updatedAt: Date;
+};
+
+type LeanMembershipDoc = {
+  role: string;
+  userId: mongoose.Types.ObjectId;
+  workspaceId: mongoose.Types.ObjectId;
+};
+
 interface WorkspaceContext {
-  workspace: { _id: any; name: string; slug: string; description?: string; settings: Record<string, unknown>; memberIds?: any[]; updatedAt: Date } | null;
-  membership: { role: string; userId: any; workspaceId: any } | null;
+  workspace: LeanWorkspaceDoc | null;
+  membership: LeanMembershipDoc | null;
   errorResponse?: NextResponse;
 }
 
@@ -37,7 +54,7 @@ async function getWorkspaceContext(
   try {
     await connectToDatabase();
 
-    const workspace = await WorkspaceModel.findById(workspaceId).lean<{ _id: any; name: string; slug: string; description?: string; settings: Record<string, unknown>; memberIds?: any[]; updatedAt: Date } | null>();
+    const workspace = await WorkspaceModel.findById(workspaceId).lean<LeanWorkspaceDoc | null>();
     if (!workspace) {
       return {
         workspace: null,
@@ -52,7 +69,7 @@ async function getWorkspaceContext(
     const membership = await MembershipModel.findOne({
       userId,
       workspaceId: workspace._id,
-    }).lean<{ role: string; userId: any; workspaceId: any } | null>();
+    }).lean<LeanMembershipDoc | null>();
 
     if (!membership) {
       return {
@@ -66,7 +83,7 @@ async function getWorkspaceContext(
     }
 
     return { workspace, membership };
-  } catch (error) {
+  } catch {
     return {
       workspace: null,
       membership: null,
@@ -163,7 +180,7 @@ export async function PATCH(
       workspaceId,
       { $set: parsed.data },
       { new: true, runValidators: true }
-    ).lean<{ _id: any; name: string; slug: string; description?: string; settings: Record<string, unknown>; memberIds?: any[]; updatedAt: Date } | null>();
+    ).lean<LeanWorkspaceDoc | null>();
 
     return NextResponse.json({
       workspace: {
@@ -178,7 +195,7 @@ export async function PATCH(
         updatedAt: updated!.updatedAt.toISOString(),
       },
     });
-  } catch (error) {
+  } catch {
     return NextResponse.json(
       { error: "Failed to update workspace" },
       { status: 500 }
@@ -194,7 +211,7 @@ export async function DELETE(
   if (errorResponse) return errorResponse;
 
   const { workspaceId } = await params;
-  const { workspace, membership, errorResponse: ctxError } =
+  const { membership, errorResponse: ctxError } =
     await getWorkspaceContext(workspaceId, user.id);
 
   if (ctxError) return ctxError;
@@ -226,7 +243,7 @@ export async function DELETE(
     await WorkspaceModel.findByIdAndDelete(workspaceId);
 
     return NextResponse.json({ success: true });
-  } catch (error) {
+  } catch {
     return NextResponse.json(
       { error: "Failed to delete workspace" },
       { status: 500 }

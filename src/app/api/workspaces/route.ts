@@ -4,8 +4,8 @@ import { requireApiUser } from "@/lib/session";
 import { WorkspaceModel } from "@/models/workspace.model";
 import { MembershipModel } from "@/models/membership.model";
 import { ProjectModel } from "@/models/project.model";
-import { canManageWorkspace } from "@/lib/rbac";
 import { z } from "zod";
+import type mongoose from "mongoose";
 
 const createWorkspaceSchema = z.object({
   name: z.string().trim().min(2).max(80),
@@ -21,22 +21,36 @@ export async function GET() {
   try {
     await connectToDatabase();
 
+    type LeanWorkspaceDoc = {
+      _id: mongoose.Types.ObjectId;
+      name: string;
+      slug: string;
+      description?: string;
+      memberIds?: mongoose.Types.ObjectId[];
+      updatedAt: Date;
+    };
+    type LeanMembershipWithWorkspace = {
+      _id: mongoose.Types.ObjectId;
+      role: string;
+      userId: mongoose.Types.ObjectId;
+      workspaceId: LeanWorkspaceDoc | null;
+    };
     const memberships = await MembershipModel.find({
       userId: user.id,
       groupId: { $exists: false },
     })
       .populate("workspaceId")
-          .lean<{ _id: any; role: string; userId: any; workspaceId: { _id: any; name: string; slug: string; description?: string; memberIds?: any[]; updatedAt: Date } | null }[]>();
+      .lean<LeanMembershipWithWorkspace[]>();
 
-    type WorkspaceMembership = (typeof memberships)[number] & {
-      workspaceId: NonNullable<(typeof memberships)[number]["workspaceId"]>;
+    type WorkspaceMembership = LeanMembershipWithWorkspace & {
+      workspaceId: NonNullable<LeanMembershipWithWorkspace["workspaceId"]>;
     };
     const validMemberships = memberships.filter(
       (membership): membership is WorkspaceMembership =>
         membership.workspaceId !== null
     );
     const projectCounts = await ProjectModel.aggregate<{
-      _id: { toString(): string };
+      _id: mongoose.Types.ObjectId;
       count: number;
     }>([
       {

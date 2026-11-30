@@ -87,15 +87,34 @@ export function EditorWorkspaceShell({
   const [aiError, setAiError] = React.useState<string | null>(null);
   const [aiLoading, setAiLoading] = React.useState(false);
   const [settingsOpen, setSettingsOpen] = React.useState(false);
-  const [activeProjectName, setActiveProjectName] = React.useState(projectName);
   const [activeSaveStatus, setActiveSaveStatus] =
     React.useState<SaveStatus>(saveStatus);
+  const [activeConnectionStatus, setActiveConnectionStatus] =
+    React.useState<ConnectionStatus>(connectionStatus);
+  const [activeCollaborators, setActiveCollaborators] =
+    React.useState<CollaboratorPresence[]>(collaborators);
+  const [projectTemplateName, setProjectTemplateName] = React.useState<
+    string | null
+  >(null);
   const handleSaveStatusChange = React.useCallback((status: SaveStatus) => {
     setActiveSaveStatus(status);
   }, []);
-  const handleProjectNameChange = React.useCallback((name: string) => {
-    setActiveProjectName(name);
+  const handleCollaborationChange = React.useCallback(
+    (status: ConnectionStatus, online: CollaboratorPresence[]) => {
+      setActiveConnectionStatus(status);
+      setActiveCollaborators(online);
+    },
+    []
+  );
+  const handleProjectNameChange = React.useCallback(() => {
+    // Project name is sourced from the server; no local state to update.
   }, []);
+  const handleProjectTemplateNameChange = React.useCallback(
+    (name: string | null) => {
+      setProjectTemplateName(name);
+    },
+    []
+  );
 
   const handleAiPromptSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -204,8 +223,8 @@ export function EditorWorkspaceShell({
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-background text-foreground">
       {/* Top IDE Bar */}
-      <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border bg-card px-3">
-        <div className="flex items-center gap-2.5 min-w-0">
+      <header className="grid h-12 shrink-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3 border-b border-border bg-card px-3">
+        <div className="flex items-center gap-2 min-w-0">
           <Tooltip>
             <TooltipTrigger asChild>
               <Button asChild variant="ghost" size="icon-sm">
@@ -219,30 +238,37 @@ export function EditorWorkspaceShell({
 
           <DevSyncBrand compact />
           <span className="text-muted-foreground/50">/</span>
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="truncate text-xs font-medium text-foreground">
-              {activeProjectName ?? projectName ?? "No active project"}
-            </span>
-            {currentUser ? (
-              <Badge variant="outline" className="hidden md:inline-flex gap-1.5 text-[11px]">
-                <span
-                  className="size-2 rounded-full"
-                  style={{ backgroundColor: currentUser.avatarColor }}
-                />
-                {currentUser.name}
-              </Badge>
-            ) : null}
-          </div>
+
+          {currentUser ? (
+            <Badge variant="outline" className="hidden md:inline-flex gap-1.5 text-[11px]">
+              <span
+                className="size-2 rounded-full"
+                style={{ backgroundColor: currentUser.avatarColor }}
+              />
+              {currentUser.name}
+            </Badge>
+          ) : null}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="min-w-0 max-w-[40vw] text-center">
+          <span className="block truncate text-sm font-semibold leading-tight text-foreground">
+            {projectName ?? "No active project"}
+          </span>
+          {projectTemplateName ? (
+            <span className="block whitespace-normal break-words text-[10px] leading-tight text-muted-foreground">
+              {projectTemplateName}
+            </span>
+          ) : null}
+        </div>
+
+        <div className="flex min-w-0 items-center justify-self-end gap-2">
           <div className="hidden sm:flex items-center gap-1.5 rounded-md border border-border bg-background/60 px-2 py-1 text-xs text-muted-foreground">
             <Users className="size-3.5" />
-            <span>{collaborators.length} online</span>
+            <span>{activeCollaborators.length} online</span>
           </div>
 
           <SaveStatusBadge status={activeSaveStatus} />
-          <ConnectionStatusBadge status={connectionStatus} />
+          <ConnectionStatusBadge status={activeConnectionStatus} />
 
           <Separator orientation="vertical" className="h-5 mx-1" />
 
@@ -462,11 +488,14 @@ export function EditorWorkspaceShell({
 
         <ProjectWorkbench
           key={`${workspaceId ?? ""}:${projectId ?? ""}`}
+          currentUser={currentUser}
           workspaceId={workspaceId}
           projectId={projectId}
           onSaveStatusChange={handleSaveStatusChange}
           onProjectNameChange={handleProjectNameChange}
+          onProjectTemplateNameChange={handleProjectTemplateNameChange}
           onPreviewUrlChange={() => {}}
+          onCollaborationChange={handleCollaborationChange}
         />
       </div>
 

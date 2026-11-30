@@ -6,11 +6,30 @@ import { MembershipModel } from "@/models/membership.model";
 import { InvitationModel } from "@/models/invitation.model";
 import { canRevokeInvitations } from "@/lib/rbac";
 import { WorkspaceRole } from "@/types/domain";
+import type mongoose from "mongoose";
+
+type LeanWorkspaceDoc = {
+  _id: mongoose.Types.ObjectId;
+  name: string;
+  slug: string;
+};
+
+type LeanMembershipDoc = {
+  role: string;
+  userId: mongoose.Types.ObjectId;
+  workspaceId: mongoose.Types.ObjectId;
+};
+
+type LeanInvitationDoc = {
+  _id: mongoose.Types.ObjectId;
+  workspaceId: mongoose.Types.ObjectId;
+  acceptedAt?: Date;
+};
 
 interface InvitationContext {
-  workspace: { _id: any; name: string; slug: string } | null;
-  membership: { role: string; userId: any; workspaceId: any } | null;
-  invitation: { _id: any; workspaceId: any; acceptedAt?: Date } | null;
+  workspace: LeanWorkspaceDoc | null;
+  membership: LeanMembershipDoc | null;
+  invitation: LeanInvitationDoc | null;
   errorResponse?: NextResponse;
 }
 
@@ -22,7 +41,7 @@ async function getInvitationContext(
   try {
     await connectToDatabase();
 
-    const workspace = await WorkspaceModel.findById(workspaceId).lean();
+    const workspace = await WorkspaceModel.findById(workspaceId).lean<LeanWorkspaceDoc | null>();
     if (!workspace) {
       return {
         workspace: null,
@@ -38,7 +57,7 @@ async function getInvitationContext(
     const membership = await MembershipModel.findOne({
       userId,
       workspaceId: workspace._id,
-    }).lean();
+    }).lean<LeanMembershipDoc | null>();
 
     if (!membership) {
       return {
@@ -52,7 +71,7 @@ async function getInvitationContext(
       };
     }
 
-    const invitation = await InvitationModel.findById(invitationId).lean();
+    const invitation = await InvitationModel.findById(invitationId).lean<LeanInvitationDoc | null>();
     if (!invitation || invitation.workspaceId.toString() !== workspaceId) {
       return {
         workspace,
@@ -66,7 +85,7 @@ async function getInvitationContext(
     }
 
     return { workspace, membership, invitation };
-  } catch (error) {
+  } catch {
     return {
       workspace: null,
       membership: null,
@@ -87,7 +106,7 @@ export async function DELETE(
   if (errorResponse) return errorResponse;
 
   const { workspaceId, invitationId } = await params;
-  const { workspace, membership, invitation, errorResponse: ctxError } =
+  const { membership, invitation, errorResponse: ctxError } =
     await getInvitationContext(workspaceId, invitationId, user.id);
 
   if (ctxError) return ctxError;

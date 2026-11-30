@@ -197,7 +197,7 @@ export async function POST(
         expiresAt: { $gt: acceptedAt },
       },
       { $set: { acceptedBy: user.id, acceptedAt } },
-      { new: true }
+      { returnDocument: "after" }
     ).lean();
     if (!claimedInvitation) {
       return NextResponse.json(
@@ -218,7 +218,7 @@ export async function POST(
       const workspace = await WorkspaceModel.findByIdAndUpdate(
         invitation.workspaceId,
         { $addToSet: { memberIds: new mongoose.Types.ObjectId(user.id) } },
-        { new: true }
+        { returnDocument: "after" }
       );
       if (!workspace) {
         throw new Error("Invitation workspace no longer exists");

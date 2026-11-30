@@ -1,57 +1,89 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# DevSync
 
-## Nemotron AI
+DevSync is a Next.js collaborative project workspace. It uses MongoDB for
+accounts, workspaces, project metadata, and source files; Monaco for editing;
+Yjs/Hocuspocus for per-file collaboration; and WebContainers for browser-local
+Node.js execution and previews.
 
-The authenticated `POST /api/ai/chat` route proxies chat completions to NVIDIA
-from the server, so `NVIDIA_API_KEY` is never sent to the browser. Configure
-`NVIDIA_API_BASE_URL`, `NVIDIA_API_KEY`, and `NVIDIA_MODEL_ID` in `.env.local`;
-the default model is `nvidia/nemotron-3-ultra-550b-a55b`. Request and timeout
-configuration is also available through `AI_REQUEST_TIMEOUT_MS`.
+## Local setup
 
-The agent receives the selected project's file tools: it can list files, read
-relevant source, and create or update files. File writes are saved automatically
-and limited to users with file-management permission. Credential files and
-common secret values are withheld from model context; the agent cannot delete
-files or execute shell commands. The service sends conversation history and
-streams the final response when supported. The
-[NVIDIA NIM API reference](https://docs.nvidia.com/nim/large-language-models/latest/api-reference.html)
-documents streaming and tool calling for NIM chat completions, but notes that
-available features depend on the deployed model and inference engine. If the
-provider explicitly rejects tool calling, the agent returns an error rather
-than pretending to have inspected or changed files. If streaming is rejected,
-the final response falls back to non-streaming mode.
+Requirements: a supported Node.js release, MongoDB, and a browser that supports
+WebContainers. WebContainers require a secure context and Cross-Origin
+Isolation. `next.config.ts` configures the required COOP/COEP headers for the
+Next.js app.
 
-## Getting Started
+1. Install dependencies with `npm install`.
+2. Copy `.env.example` to `.env.local` and set `MONGODB_URI`, `AUTH_SECRET`,
+   `AUTH_URL`, and `NEXT_PUBLIC_APP_URL`. Generate an auth secret with:
 
-First, run the development server:
+   ```sh
+   node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
+   ```
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+3. Start the app:
+
+   ```sh
+   npm run dev
+   ```
+
+4. To enable collaborative editing, start Hocuspocus in a second terminal:
+
+   ```sh
+   npm run collab
+   ```
+
+   Configure `HOCUSPOCUS_PORT`, `NEXT_PUBLIC_HOCUSPOCUS_URL`, and
+   `COLLAB_INTERNAL_SECRET` consistently for the app and collaboration service.
+   The app remains usable without Hocuspocus, but real-time editing will not
+   connect.
+
+Open `http://localhost:3000`. To activate Nemotron, configure `NVIDIA_API_KEY`.
+`NVIDIA_BASE_URL` and `NVIDIA_MODEL` are supported; the existing
+`NVIDIA_API_BASE_URL` and `NVIDIA_MODEL_ID` names remain compatible and take
+precedence when both forms are set. The default model is
+`nvidia/nemotron-3-ultra-550b-a55b`. NVIDIA credentials are read only by the
+server-side AI service.
+
+## Project workspace
+
+The project dialog can create empty projects or executable starters:
+
+- Static HTML, CSS, and JavaScript
+- React + Vite (JavaScript or TypeScript)
+- Vue + Vite (JavaScript or TypeScript)
+- Next.js and Next.js full-stack
+- React + Express and Express API
+
+An optional natural-language prompt asks the configured AI service to generate
+the initial files. The file explorer supports nested folders and text files;
+source changes are saved to MongoDB. Runtime-generated source and manifest
+changes are synchronized back to project storage, while `node_modules`, build
+output, and runtime caches are excluded.
+
+Static projects retain the in-browser HTML preview. Projects with a
+`package.json` mount into WebContainer, where npm installation, the configured
+development command, an xterm.js shell, and the preview iframe run in the
+user's browser. Each collaborator runs a separate WebContainer. WebContainers
+do not support every Node package or native binary; unsupported dependencies
+are reported by the runtime. They do not provide a local MongoDB or other
+database server; use a configured remote database when a project requires one.
+
+## Current service boundaries
+
+- Hocuspocus persists Yjs document state and file text in MongoDB. It is a
+  separate process, not a WebContainer runtime.
+- The AI agent currently has project-scoped list/read/write file tools and
+  enforces workspace permissions and credential-file exclusions. File writes
+  are currently applied directly; an AI diff approval workflow and execution
+  tools such as `run_tests` are not yet implemented.
+- The workspace chat panel is not connected to a Socket.IO server or message
+  API yet. Socket.IO dependencies and message persistence models alone do not
+  provide live chat.
+
+## Validation
+
+```sh
+npm run typecheck
+npm run lint
+npm run build
 ```
-
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
-
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
-
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
-
-## Learn More
-
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.

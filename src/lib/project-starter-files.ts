@@ -1,66 +1,16 @@
 import { Types } from "mongoose";
+import { hashFileContent } from "@/lib/server-context";
+import { detectLanguageFromFilename, isIgnoredRuntimePath } from "@/lib/constants";
+import {
+  buildTemplateFiles,
+  getTemplateMetadata,
+  type TemplateFileSpec,
+} from "@/lib/project-templates";
 import { ProjectFileModel } from "@/models/project-file.model";
-
-interface StarterFile {
-  name: string;
-  language: string;
-  content: string;
-}
-
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-export function getProjectStarterFiles(projectName: string): StarterFile[] {
-  return [
-    {
-      name: "index.html",
-      language: "html",
-      content: `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>${escapeHtml(projectName)}</title>
-  <link rel="stylesheet" href="style.css" />
-</head>
-<body>
-  <h1>Hello, World!</h1>
-  <p>Welcome to your new project.</p>
-  <script src="script.js"></script>
-</body>
-</html>`,
-    },
-    {
-      name: "style.css",
-      language: "css",
-      content: `/* Default stylesheet */
-body {
-  font-family: system-ui, sans-serif;
-  margin: 0;
-  padding: 2rem;
-  line-height: 1.6;
-}
-
-h1 {
-  color: #2563eb;
-}
-`,
-    },
-    {
-      name: "script.js",
-      language: "javascript",
-      content: `// Default script
-console.log("Hello from script.js");
-`,
-    },
-  ];
-}
+import type {
+  ProjectLanguageVariant,
+  ProjectTemplateId,
+} from "@/types/domain";
 
 function isDuplicateKeyError(error: unknown): boolean {
   return (
@@ -71,13 +21,20 @@ function isDuplicateKeyError(error: unknown): boolean {
   );
 }
 
-export async function ensureProjectStarterFiles(
+export function getProjectStarterFiles(
+  projectName: string,
+  templateId: ProjectTemplateId = "static-html",
+  variant?: ProjectLanguageVariant
+): TemplateFileSpec[] {
+  return buildTemplateFiles(templateId, projectName, variant);
+}
+
+export async function ensureProjectRootFolder(
   projectId: Types.ObjectId,
   projectName: string
 ) {
-  let rootFolder;
   try {
-    rootFolder = await ProjectFileModel.findOneAndUpdate(
+    const rootFolder = await ProjectFileModel.findOneAndUpdate(
       { projectId, path: "/", type: "folder" },
       {
         $set: { isDeleted: false },
@@ -87,69 +44,169 @@ export async function ensureProjectStarterFiles(
           name: projectName,
           path: "/",
           type: "folder",
+          content: "",
+          sizeBytes: 0,
         },
       },
-      { upsert: true, new: true }
+      { upsert: true, returnDocument: "after" }
     );
+    if (!rootFolder) {
+      throw new Error("Failed to create project root folder");
+    }
+    return rootFolder;
   } catch (error) {
     if (!isDuplicateKeyError(error)) throw error;
-    rootFolder = await ProjectFileModel.findOne({
+    const rootFolder = await ProjectFileModel.findOne({
       projectId,
       path: "/",
       type: "folder",
     });
     if (!rootFolder) throw error;
-  }
-
-  if (!rootFolder) {
-    throw new Error("Failed to create project root folder");
-  }
-
-  const starterFiles = getProjectStarterFiles(projectName);
-  const starterPaths = new Set(
-    starterFiles.map((file) => `/${file.name}`)
-  );
-  const existingChildren = await ProjectFileModel.find({
-    projectId,
-    path: { $ne: "/" },
-  })
-    .select("path")
-    .lean<{ path: string }[]>();
-  const hasStarterFiles = existingChildren.some((file) =>
-    starterPaths.has(file.path)
-  );
-
-  if (existingChildren.length > 0 && !hasStarterFiles) {
     return rootFolder;
   }
+}
 
-  for (const file of starterFiles) {
-    const path = `/${file.name}`;
-    if (existingChildren.some((existing) => existing.path === path)) continue;
+export async function writeTemplateFilesToProject(
+  projectId: Types.ObjectId,
+  projectName: string,
+  files: TemplateFileSpec[]
+) {
+  const rootFolder = await ensureProjectRootFolder(projectId, projectName);
+  const folderIdByPath = new Map<string, Types.ObjectId>([
+    ["/", rootFolder._id],
+  ]);
+
+  const ensureFolder = async (folderPath: string): Promise<Types.ObjectId> => {
+    const cached = folderIdByPath.get(folderPath);
+    if (cached) return cached;
+
+    const clean = folderPath.replace(/\/+$/, "");
+    const parts = clean.split("/").filter(Boolean);
+    if (parts.length === 0) return rootFolder._id;
+
+    const name = parts[parts.length - 1];
+    const parentPath =
+      parts.length === 1 ? "/" : `/${parts.slice(0, -1).join("/")}`;
+    const parentId = await ensureFolder(parentPath);
+
+    let folder = await ProjectFileModel.findOne({
+      projectId,
+      path: clean,
+    });
+    if (folder?.isDeleted) {
+      await ProjectFileModel.deleteOne({ _id: folder._id });
+      folder = null;
+    }
+    if (!folder) {
+      try {
+        folder = await ProjectFileModel.create({
+          projectId,
+          parentId,
+          name,
+          path: clean,
+          type: "folder",
+          content: "",
+          sizeBytes: 0,
+        });
+      } catch (error) {
+        if (!isDuplicateKeyError(error)) throw error;
+        folder = await ProjectFileModel.findOne({ projectId, path: clean });
+      }
+    }
+    if (!folder) {
+      throw new Error(`Failed to initialize folder ${clean}`);
+    }
+    folderIdByPath.set(clean, folder._id);
+    return folder._id;
+  };
+
+  for (const file of files) {
+    const normalizedPath = `/${file.path.replace(/^\/+/, "")}`;
+    if (isIgnoredRuntimePath(normalizedPath)) continue;
+
+    const segments = normalizedPath.slice(1).split("/").filter(Boolean);
+    const name = segments.pop();
+    if (!name) continue;
+
+    const parentPath =
+      segments.length === 0 ? "/" : `/${segments.join("/")}`;
+    const parentId = await ensureFolder(parentPath);
+
+    await ProjectFileModel.deleteMany({
+      projectId,
+      path: normalizedPath,
+      isDeleted: true,
+    });
+
+    const content = file.content ?? "";
+    const language = file.language ?? detectLanguageFromFilename(name);
+    const sizeBytes = Buffer.byteLength(content, "utf8");
+    const contentHash = hashFileContent(content);
 
     try {
       await ProjectFileModel.updateOne(
-        { projectId, path },
+        { projectId, path: normalizedPath },
         {
           $setOnInsert: {
             projectId,
-            parentId: rootFolder._id,
-            name: file.name,
-            path,
+            parentId,
+            name,
+            path: normalizedPath,
             type: "file",
-            language: file.language,
-            content: file.content,
-            sizeBytes: Buffer.byteLength(file.content, "utf8"),
+            language,
+            content,
+            sizeBytes,
+            contentHash,
           },
         },
         { upsert: true }
       );
     } catch (error) {
       if (!isDuplicateKeyError(error)) throw error;
-      const existing = await ProjectFileModel.exists({ projectId, path });
-      if (!existing) throw error;
     }
   }
 
   return rootFolder;
+}
+
+export async function ensureProjectStarterFiles(
+  projectId: Types.ObjectId,
+  projectName: string,
+  options?: {
+    template?: ProjectTemplateId;
+    languageVariant?: ProjectLanguageVariant;
+    isEmpty?: boolean;
+    customFiles?: TemplateFileSpec[];
+  }
+) {
+  const rootFolder = await ensureProjectRootFolder(projectId, projectName);
+  if (options?.isEmpty) {
+    return rootFolder;
+  }
+
+  const existingChildrenCount = await ProjectFileModel.countDocuments({
+    projectId,
+    path: { $ne: "/" },
+    isDeleted: false,
+  });
+  if (existingChildrenCount > 0) {
+    return rootFolder;
+  }
+
+  if (options?.customFiles && options.customFiles.length > 0) {
+    return writeTemplateFilesToProject(
+      projectId,
+      projectName,
+      options.customFiles
+    );
+  }
+
+  const templateId = options?.template ?? "static-html";
+  const meta = getTemplateMetadata(templateId);
+  const files = buildTemplateFiles(
+    templateId,
+    projectName,
+    options?.languageVariant ?? meta.defaultVariant
+  );
+  return writeTemplateFilesToProject(projectId, projectName, files);
 }

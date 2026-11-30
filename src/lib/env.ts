@@ -63,9 +63,11 @@ export function getServerEnv(): ServerEnv {
     HOCUSPOCUS_PORT: process.env.HOCUSPOCUS_PORT,
     SOCKET_PORT: process.env.SOCKET_PORT,
     COLLAB_INTERNAL_SECRET: process.env.COLLAB_INTERNAL_SECRET,
-    NVIDIA_API_BASE_URL: process.env.NVIDIA_API_BASE_URL,
+    NVIDIA_API_BASE_URL:
+      process.env.NVIDIA_API_BASE_URL || process.env.NVIDIA_BASE_URL,
     NVIDIA_API_KEY: process.env.NVIDIA_API_KEY,
-    NVIDIA_MODEL_ID: process.env.NVIDIA_MODEL_ID,
+    NVIDIA_MODEL_ID:
+      process.env.NVIDIA_MODEL_ID || process.env.NVIDIA_MODEL,
     AI_REQUEST_TIMEOUT_MS: process.env.AI_REQUEST_TIMEOUT_MS,
     AI_MAX_CONTEXT_FILES: process.env.AI_MAX_CONTEXT_FILES,
   });

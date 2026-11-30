@@ -7,16 +7,39 @@ import { MembershipModel } from "@/models/membership.model";
 import { canManageGroups, canAccessGroup } from "@/lib/rbac";
 import { z } from "zod";
 import { WorkspaceRole } from "@/types/domain";
+import type mongoose from "mongoose";
 
 const updateGroupSchema = z.object({
   name: z.string().trim().min(2).max(60).optional(),
   description: z.string().max(300).optional(),
 });
 
+type LeanWorkspaceDoc = {
+  _id: mongoose.Types.ObjectId;
+  name: string;
+  slug: string;
+};
+
+type LeanGroupDoc = {
+  _id: mongoose.Types.ObjectId;
+  workspaceId: mongoose.Types.ObjectId;
+  name: string;
+  description?: string;
+  memberIds?: mongoose.Types.ObjectId[];
+  createdAt: Date;
+  updatedAt: Date;
+};
+
+type LeanMembershipDoc = {
+  role: string;
+  userId: mongoose.Types.ObjectId;
+  workspaceId: mongoose.Types.ObjectId;
+};
+
 interface GroupContext {
-  workspace: { _id: any; name: string; slug: string } | null;
-  group: { _id: any; workspaceId: any; name: string; description?: string; memberIds?: any[]; createdAt: Date; updatedAt: Date } | null;
-  membership: { role: string; userId: any; workspaceId: any } | null;
+  workspace: LeanWorkspaceDoc | null;
+  group: LeanGroupDoc | null;
+  membership: LeanMembershipDoc | null;
   errorResponse?: NextResponse;
 }
 
@@ -28,7 +51,7 @@ async function getGroupContext(
   try {
     await connectToDatabase();
 
-    const workspace = await WorkspaceModel.findById(workspaceId).lean();
+    const workspace = await WorkspaceModel.findById(workspaceId).lean<LeanWorkspaceDoc | null>();
     if (!workspace) {
       return {
         workspace: null,
@@ -41,7 +64,7 @@ async function getGroupContext(
       };
     }
 
-    const group = await GroupModel.findById(groupId).lean();
+    const group = await GroupModel.findById(groupId).lean<LeanGroupDoc | null>();
     if (!group || group.workspaceId.toString() !== workspaceId) {
       return {
         workspace,
@@ -58,7 +81,7 @@ async function getGroupContext(
       userId,
       workspaceId: workspace._id,
       groupId: { $exists: false },
-    }).lean();
+    }).lean<LeanMembershipDoc | null>();
 
     if (!membership) {
       return {
@@ -73,7 +96,7 @@ async function getGroupContext(
     }
 
     return { workspace, group, membership };
-  } catch (error) {
+  } catch {
     return {
       workspace: null,
       group: null,
@@ -94,7 +117,7 @@ export async function GET(
   if (errorResponse) return errorResponse;
 
   const { workspaceId, groupId } = await params;
-  const { workspace, group, membership, errorResponse: ctxError } =
+  const { membership, errorResponse: ctxError } =
     await getGroupContext(workspaceId, groupId, user.id);
 
   if (ctxError) return ctxError;
@@ -110,15 +133,15 @@ export async function GET(
     await connectToDatabase();
 
       interface PopulatedMember {
-        _id: any;
+        _id: mongoose.Types.ObjectId;
         name: string;
         email: string;
         avatarColor: string;
       }
 
       interface PopulatedGroup {
-        _id: any;
-        workspaceId: any;
+        _id: mongoose.Types.ObjectId;
+        workspaceId: mongoose.Types.ObjectId;
         name: string;
         description?: string;
         memberIds?: PopulatedMember[];
@@ -163,7 +186,7 @@ export async function PATCH(
   if (errorResponse) return errorResponse;
 
   const { workspaceId, groupId } = await params;
-  const { workspace, group, membership, errorResponse: ctxError } =
+  const { membership, errorResponse: ctxError } =
     await getGroupContext(workspaceId, groupId, user.id);
 
   if (ctxError) return ctxError;
@@ -194,15 +217,15 @@ export async function PATCH(
     await connectToDatabase();
 
       interface PopulatedMember {
-        _id: any;
+        _id: mongoose.Types.ObjectId;
         name: string;
         email: string;
         avatarColor: string;
       }
 
       interface PopulatedGroup {
-        _id: any;
-        workspaceId: any;
+        _id: mongoose.Types.ObjectId;
+        workspaceId: mongoose.Types.ObjectId;
         name: string;
         description?: string;
         memberIds?: PopulatedMember[];
@@ -251,7 +274,7 @@ export async function DELETE(
   if (errorResponse) return errorResponse;
 
   const { workspaceId, groupId } = await params;
-  const { workspace, group, membership, errorResponse: ctxError } =
+  const { membership, errorResponse: ctxError } =
     await getGroupContext(workspaceId, groupId, user.id);
 
   if (ctxError) return ctxError;

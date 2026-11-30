@@ -1,4 +1,11 @@
 import mongoose, { Schema, type Document, type Model } from "mongoose";
+import {
+  PROJECT_TEMPLATE_IDS,
+  type ProjectFramework,
+  type ProjectLanguageVariant,
+  type ProjectRuntimeConfig,
+  type ProjectTemplateId,
+} from "@/types/domain";
 
 export interface IProject extends Document {
   workspaceId: mongoose.Types.ObjectId;
@@ -6,6 +13,12 @@ export interface IProject extends Document {
   name: string;
   slug: string;
   description?: string;
+  template: ProjectTemplateId;
+  languageVariant: ProjectLanguageVariant;
+  framework: ProjectFramework;
+  isEmpty: boolean;
+  aiGenerated: boolean;
+  runtimeConfig: ProjectRuntimeConfig;
   settings: {
     isPublic: boolean;
     defaultBranch: string;
@@ -50,6 +63,36 @@ const projectSchema = new Schema<IProject>(
       type: String,
       trim: true,
       maxlength: 500,
+    },
+    template: {
+      type: String,
+      enum: PROJECT_TEMPLATE_IDS,
+      default: "static-html",
+    },
+    languageVariant: {
+      type: String,
+      enum: ["js", "ts"],
+      default: "js",
+    },
+    framework: {
+      type: String,
+      enum: ["static", "react", "vue", "nextjs", "express"],
+      default: "static",
+    },
+    isEmpty: {
+      type: Boolean,
+      default: false,
+    },
+    aiGenerated: {
+      type: Boolean,
+      default: false,
+    },
+    runtimeConfig: {
+      devCommand: { type: String, trim: true, maxlength: 120 },
+      installCommand: { type: String, trim: true, maxlength: 120 },
+      testCommand: { type: String, trim: true, maxlength: 120 },
+      defaultPort: { type: Number, min: 0, max: 65535 },
+      previewPath: { type: String, trim: true, maxlength: 200 },
     },
     settings: {
       isPublic: { type: Boolean, default: false },

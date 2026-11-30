@@ -54,10 +54,13 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { useLayoutStore } from "@/stores/layout-store";
+import { getTemplateMetadata, PROJECT_TEMPLATES } from "@/lib/project-templates";
 import type {
   GroupSummary,
   HealthStatusPayload,
+  ProjectLanguageVariant,
   ProjectSummary,
+  ProjectTemplateId,
   SessionUser,
   WorkspaceSummary,
   WorkspaceRole,
@@ -119,6 +122,10 @@ interface DashboardForm {
   role: "admin" | "developer" | "viewer";
   groupId: string;
   memberId: string;
+  template: ProjectTemplateId;
+  languageVariant: ProjectLanguageVariant;
+  isEmpty: boolean;
+  aiPrompt: string;
 }
 
 const EMPTY_FORM: DashboardForm = {
@@ -129,6 +136,10 @@ const EMPTY_FORM: DashboardForm = {
   role: "developer",
   groupId: "",
   memberId: "",
+  template: "static-html",
+  languageVariant: "js",
+  isEmpty: false,
+  aiPrompt: "",
 };
 
 async function apiRequest<T>(
@@ -399,6 +410,10 @@ export function DashboardShell({
             name: form.name,
             description: form.description,
             groupId: form.groupId || undefined,
+            template: form.template,
+            languageVariant: form.languageVariant,
+            isEmpty: form.isEmpty,
+            aiPrompt: form.aiPrompt.trim() || undefined,
           })
         );
         setProjects((current) => [project, ...current]);
@@ -1527,6 +1542,98 @@ export function DashboardShell({
                     ))}
                   </select>
                 </label>
+              ) : null}
+
+              {modalAction === "create-project" ? (
+                <>
+                  <label className="block space-y-1.5 text-xs">
+                    <span className="font-medium">Template</span>
+                    <select
+                      value={form.template}
+                      onChange={(event) => {
+                        const template = event.target.value as ProjectTemplateId;
+                        const metadata = getTemplateMetadata(template);
+                        setForm((value) => ({
+                          ...value,
+                          template,
+                          languageVariant: metadata.defaultVariant,
+                        }));
+                      }}
+                      className="h-9 w-full rounded-md border border-input bg-background px-2 text-xs"
+                    >
+                      {PROJECT_TEMPLATES.map((template) => (
+                        <option key={template.id} value={template.id}>
+                          {template.category === "static"
+                            ? "Static"
+                            : template.category === "frontend"
+                              ? "Frontend"
+                              : "Full-stack"}{" "}
+                          - {template.name}
+                        </option>
+                      ))}
+                    </select>
+                    <span className="block text-[11px] text-muted-foreground">
+                      {getTemplateMetadata(form.template).description}
+                    </span>
+                  </label>
+
+                  {getTemplateMetadata(form.template).supportsVariantToggle ? (
+                    <label className="block space-y-1.5 text-xs">
+                      <span className="font-medium">Language</span>
+                      <select
+                        value={form.languageVariant}
+                        onChange={(event) =>
+                          setForm((value) => ({
+                            ...value,
+                            languageVariant: event.target.value as ProjectLanguageVariant,
+                          }))
+                        }
+                        className="h-9 w-full rounded-md border border-input bg-background px-2 text-xs"
+                      >
+                        <option value="js">JavaScript</option>
+                        <option value="ts">TypeScript</option>
+                      </select>
+                    </label>
+                  ) : null}
+
+                  <label className="flex items-center gap-2 text-xs">
+                    <input
+                      type="checkbox"
+                      checked={form.isEmpty}
+                      onChange={(event) =>
+                        setForm((value) => ({
+                          ...value,
+                          isEmpty: event.target.checked,
+                        }))
+                      }
+                      className="size-4 accent-primary"
+                    />
+                    <span>Create an empty project without starter files</span>
+                  </label>
+
+                  <label className="block space-y-1.5 text-xs">
+                    <span className="font-medium">Generate with AI (optional)</span>
+                    <textarea
+                      value={form.aiPrompt}
+                      onChange={(event) =>
+                        setForm((value) => ({
+                          ...value,
+                          aiPrompt: event.target.value,
+                        }))
+                      }
+                      maxLength={4000}
+                      rows={3}
+                      disabled={form.isEmpty}
+                      placeholder="Describe the application you want to generate..."
+                      className="w-full rounded-md border border-input bg-background/70 px-3 py-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring/40 disabled:opacity-50"
+                    />
+                    {form.aiPrompt.trim() ? (
+                      <span className="block text-[11px] text-muted-foreground">
+                        AI generation requires NVIDIA_API_KEY on the server.
+                      </span>
+                    ) : null}
+                  </label>
+                </>
               ) : null}
 
               {modalAction === "invite-member" ? (

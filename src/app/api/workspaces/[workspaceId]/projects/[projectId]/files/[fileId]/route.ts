@@ -1,181 +1,134 @@
 import { NextResponse } from "next/server";
-import { connectToDatabase } from "@/lib/db";
-import { requireApiUser } from "@/lib/session";
-import { WorkspaceModel } from "@/models/workspace.model";
-import { ProjectModel } from "@/models/project.model";
-import { MembershipModel } from "@/models/membership.model";
-import { ProjectFileModel } from "@/models/project-file.model";
-import { canReadFiles, canManageFiles } from "@/lib/rbac";
+import mongoose from "mongoose";
 import { z } from "zod";
-import { WorkspaceRole } from "@/types/domain";
+import { detectLanguageFromFilename } from "@/lib/constants";
+import { connectToDatabase } from "@/lib/db";
+import { canManageFiles, canReadFiles } from "@/lib/rbac";
+import {
+  hashFileContent,
+  isValidObjectId,
+  recordActivity,
+  resolveProjectAccess,
+} from "@/lib/server-context";
+import { requireApiUser } from "@/lib/session";
+import { ProjectFileModel } from "@/models/project-file.model";
+import { YjsDocumentModel } from "@/models/yjs-document.model";
 
 const updateFileSchema = z.object({
-  name: z.string().trim().min(1).max(255).refine(
-    (name) => name !== "." && name !== ".." && !/[\\/]/.test(name),
-    "Name cannot contain path separators"
-  ).optional(),
-  content: z.string().optional(),
+  name: z
+    .string()
+    .trim()
+    .min(1)
+    .max(255)
+    .refine(
+      (name) => name !== "." && name !== ".." && !/[\\/]/.test(name),
+      "Name cannot contain path separators"
+    )
+    .optional(),
+  content: z.string().max(1_000_000).optional(),
   language: z.string().max(30).optional(),
 });
 
-interface FileContext {
-  workspace: { _id: any; name: string; slug: string } | null;
-  project: { _id: any; workspaceId: any; name: string; slug: string } | null;
-  file: any | null;
-  membership: { role: string; userId: any; workspaceId: any } | null;
-  errorResponse?: NextResponse;
+interface LeanFileRecord {
+  _id: mongoose.Types.ObjectId;
+  projectId: mongoose.Types.ObjectId;
+  parentId?: mongoose.Types.ObjectId;
+  name: string;
+  path: string;
+  type: "file" | "folder";
+  language?: string;
+  content?: string;
+  sizeBytes?: number;
+  contentHash?: string;
+  yjsDocId?: string;
+  isDeleted: boolean;
+  createdAt: Date;
+  updatedAt: Date;
 }
 
-async function getFileContext(
-  workspaceId: string,
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function serializeFile(file: LeanFileRecord) {
+  return {
+    id: file._id.toString(),
+    projectId: file.projectId.toString(),
+    parentId: file.parentId?.toString() ?? null,
+    name: file.name,
+    path: file.path,
+    type: file.type,
+    language: file.language,
+    content: file.content ?? "",
+    sizeBytes: file.sizeBytes ?? 0,
+    contentHash: file.contentHash,
+    yjsDocId: file.yjsDocId,
+    createdAt: file.createdAt.toISOString(),
+    updatedAt: file.updatedAt.toISOString(),
+  };
+}
+
+async function loadTargetFile(
   projectId: string,
-  fileId: string,
-  userId: string
-): Promise<FileContext> {
-  try {
-    await connectToDatabase();
-
-    const workspace = await WorkspaceModel.findById(workspaceId).lean();
-    if (!workspace) {
-      return {
-        workspace: null,
-        project: null,
-        file: null,
-        membership: null,
-        errorResponse: NextResponse.json(
-          { error: "Workspace not found" },
-          { status: 404 }
-        ),
-      };
-    }
-
-    const project = await ProjectModel.findById(projectId).lean();
-    if (!project || project.workspaceId.toString() !== workspaceId) {
-      return {
-        workspace,
-        project: null,
-        file: null,
-        membership: null,
-        errorResponse: NextResponse.json(
-          { error: "Project not found" },
-          { status: 404 }
-        ),
-      };
-    }
-
-    const file = await ProjectFileModel.findById(fileId).lean();
-    if (!file || file.projectId.toString() !== projectId) {
-      return {
-        workspace,
-        project,
-        file: null,
-        membership: null,
-        errorResponse: NextResponse.json(
-          { error: "File not found" },
-          { status: 404 }
-        ),
-      };
-    }
-
-    if (file.isDeleted) {
-      return {
-        workspace,
-        project,
-        file,
-        membership: null,
-        errorResponse: NextResponse.json(
-          { error: "File has been deleted" },
-          { status: 404 }
-        ),
-      };
-    }
-
-    const membership = await MembershipModel.findOne({
-      userId,
-      workspaceId: workspace._id,
-    }).lean();
-
-    if (!membership) {
-      return {
-        workspace,
-        project,
-        file,
-        membership: null,
-        errorResponse: NextResponse.json(
-          { error: "Not a member of this workspace" },
-          { status: 403 }
-        ),
-      };
-    }
-
-    return { workspace, project, file, membership };
-  } catch (error) {
-    return {
-      workspace: null,
-      project: null,
-      file: null,
-      membership: null,
-      errorResponse: NextResponse.json(
-        { error: "Failed to fetch file" },
-        { status: 500 }
-      ),
-    };
+  fileId: string
+): Promise<LeanFileRecord | null> {
+  if (!isValidObjectId(fileId)) return null;
+  const file = await ProjectFileModel.findById(
+    fileId
+  ).lean<LeanFileRecord | null>();
+  if (!file || file.projectId.toString() !== projectId || file.isDeleted) {
+    return null;
   }
+  return file;
 }
 
 export async function GET(
-  request: Request,
-  { params }: { params: Promise<{ workspaceId: string; projectId: string; fileId: string }> }
+  _request: Request,
+  {
+    params,
+  }: {
+    params: Promise<{ workspaceId: string; projectId: string; fileId: string }>;
+  }
 ) {
   const { user, errorResponse } = await requireApiUser();
   if (errorResponse) return errorResponse;
 
   const { workspaceId, projectId, fileId } = await params;
-  const { workspace, project, file, membership, errorResponse: ctxError } =
-    await getFileContext(workspaceId, projectId, fileId, user.id);
+  const access = await resolveProjectAccess(workspaceId, projectId, user.id);
+  if (access.errorResponse) return access.errorResponse;
 
-  if (ctxError) return ctxError;
-
-  if (!membership || !canReadFiles(membership.role as WorkspaceRole)) {
+  if (!canReadFiles(access.role)) {
     return NextResponse.json(
       { error: "Insufficient permissions to read file" },
       { status: 403 }
     );
   }
 
-  return NextResponse.json({
-    file: {
-      id: file._id.toString(),
-      projectId: file.projectId.toString(),
-      parentId: file.parentId?.toString(),
-      name: file.name,
-      path: file.path,
-      type: file.type,
-      language: file.language,
-      content: file.content ?? "",
-      sizeBytes: file.sizeBytes,
-      contentHash: file.contentHash,
-      yjsDocId: file.yjsDocId,
-      createdAt: file.createdAt.toISOString(),
-      updatedAt: file.updatedAt.toISOString(),
-    },
-  });
+  await connectToDatabase();
+  const file = await loadTargetFile(projectId, fileId);
+  if (!file) {
+    return NextResponse.json({ error: "File not found" }, { status: 404 });
+  }
+
+  return NextResponse.json({ file: serializeFile(file) });
 }
 
 export async function PATCH(
   request: Request,
-  { params }: { params: Promise<{ workspaceId: string; projectId: string; fileId: string }> }
+  {
+    params,
+  }: {
+    params: Promise<{ workspaceId: string; projectId: string; fileId: string }>;
+  }
 ) {
   const { user, errorResponse } = await requireApiUser();
   if (errorResponse) return errorResponse;
 
   const { workspaceId, projectId, fileId } = await params;
-  const { workspace, project, file, membership, errorResponse: ctxError } =
-    await getFileContext(workspaceId, projectId, fileId, user.id);
+  const access = await resolveProjectAccess(workspaceId, projectId, user.id);
+  if (access.errorResponse) return access.errorResponse;
 
-  if (ctxError) return ctxError;
-
-  if (!membership || !canManageFiles(membership.role as WorkspaceRole)) {
+  if (!canManageFiles(access.role)) {
     return NextResponse.json(
       { error: "Insufficient permissions to update file" },
       { status: 403 }
@@ -199,6 +152,10 @@ export async function PATCH(
 
   try {
     await connectToDatabase();
+    const file = await loadTargetFile(projectId, fileId);
+    if (!file) {
+      return NextResponse.json({ error: "File not found" }, { status: 404 });
+    }
 
     if (file.path === "/" && parsed.data.name !== undefined) {
       return NextResponse.json(
@@ -209,13 +166,14 @@ export async function PATCH(
 
     const updateData: Record<string, unknown> = {};
     let updatedPath = file.path;
+
     if (parsed.data.name !== undefined && parsed.data.name !== file.name) {
       if (file.parentId) {
         const parent = await ProjectFileModel.findOne({
           _id: file.parentId,
           projectId,
           isDeleted: false,
-        }).lean();
+        }).lean<{ path: string; type: string } | null>();
         if (!parent || parent.type !== "folder") {
           return NextResponse.json(
             { error: "Parent folder not found" },
@@ -227,11 +185,20 @@ export async function PATCH(
         updatedPath = `/${parsed.data.name}`;
       }
 
+      await ProjectFileModel.deleteMany({
+        projectId,
+        path: updatedPath,
+        isDeleted: true,
+        _id: { $ne: fileId },
+      });
+
       const existing = await ProjectFileModel.findOne({
         projectId,
         path: updatedPath,
         _id: { $ne: fileId },
-      });
+      })
+        .select("_id")
+        .lean();
       if (existing) {
         return NextResponse.json(
           { error: "File or folder already exists at this path" },
@@ -241,55 +208,58 @@ export async function PATCH(
 
       updateData.name = parsed.data.name;
       updateData.path = updatedPath;
+      if (file.type === "file" && parsed.data.language === undefined) {
+        updateData.language = detectLanguageFromFilename(parsed.data.name);
+      }
     }
-    if (parsed.data.language !== undefined) updateData.language = parsed.data.language;
+
+    if (parsed.data.language !== undefined) {
+      updateData.language = parsed.data.language;
+    }
+
     if (parsed.data.content !== undefined) {
       updateData.content = parsed.data.content;
       updateData.sizeBytes = Buffer.byteLength(parsed.data.content, "utf8");
-      updateData.contentHash = await hashContent(parsed.data.content);
+      updateData.contentHash = hashFileContent(parsed.data.content);
     }
 
     if (updatedPath !== file.path && file.type === "folder") {
       const descendants = await ProjectFileModel.find({
         projectId,
         path: new RegExp(`^${escapeRegExp(file.path)}/`),
-      }).lean();
-      await ProjectFileModel.bulkWrite(
-        descendants.map((descendant) => ({
-          updateOne: {
-            filter: { _id: descendant._id },
-            update: {
-              $set: { path: `${updatedPath}${descendant.path.slice(file.path.length)}` },
+        isDeleted: false,
+      })
+        .select("_id path")
+        .lean<Array<{ _id: mongoose.Types.ObjectId; path: string }>>();
+
+      if (descendants.length > 0) {
+        await ProjectFileModel.bulkWrite(
+          descendants.map((descendant) => ({
+            updateOne: {
+              filter: { _id: descendant._id },
+              update: {
+                $set: {
+                  path: `${updatedPath}${descendant.path.slice(file.path.length)}`,
+                },
+              },
             },
-          },
-        }))
-      );
+          }))
+        );
+      }
     }
 
     const updated = await ProjectFileModel.findByIdAndUpdate(
       fileId,
       { $set: updateData },
       { new: true, runValidators: true }
-    ).lean();
+    ).lean<LeanFileRecord | null>();
 
-    return NextResponse.json({
-      file: {
-        id: updated!._id.toString(),
-        projectId: updated!.projectId.toString(),
-        parentId: updated!.parentId?.toString(),
-        name: updated!.name,
-        path: updated!.path,
-        type: updated!.type,
-        language: updated!.language,
-        content: updated!.content ?? "",
-        sizeBytes: updated!.sizeBytes,
-        contentHash: updated!.contentHash,
-        yjsDocId: updated!.yjsDocId,
-        createdAt: updated!.createdAt.toISOString(),
-        updatedAt: updated!.updatedAt.toISOString(),
-      },
-    });
-  } catch (error) {
+    if (!updated) {
+      return NextResponse.json({ error: "File not found" }, { status: 404 });
+    }
+
+    return NextResponse.json({ file: serializeFile(updated) });
+  } catch {
     return NextResponse.json(
       { error: "Failed to update file" },
       { status: 500 }
@@ -299,26 +269,35 @@ export async function PATCH(
 
 export async function DELETE(
   request: Request,
-  { params }: { params: Promise<{ workspaceId: string; projectId: string; fileId: string }> }
+  {
+    params,
+  }: {
+    params: Promise<{ workspaceId: string; projectId: string; fileId: string }>;
+  }
 ) {
   const { user, errorResponse } = await requireApiUser();
   if (errorResponse) return errorResponse;
 
   const { workspaceId, projectId, fileId } = await params;
-  const { workspace, project, file, membership, errorResponse: ctxError } =
-    await getFileContext(workspaceId, projectId, fileId, user.id);
+  const access = await resolveProjectAccess(workspaceId, projectId, user.id);
+  if (access.errorResponse) return access.errorResponse;
 
-  if (ctxError) return ctxError;
-
-  if (!membership || !canManageFiles(membership.role as WorkspaceRole)) {
+  if (!canManageFiles(access.role)) {
     return NextResponse.json(
       { error: "Insufficient permissions to delete file" },
       { status: 403 }
     );
   }
 
+  const { searchParams } = new URL(request.url);
+  const recursive = searchParams.get("recursive") !== "false";
+
   try {
     await connectToDatabase();
+    const file = await loadTargetFile(projectId, fileId);
+    if (!file) {
+      return NextResponse.json({ error: "File not found" }, { status: 404 });
+    }
 
     if (file.path === "/") {
       return NextResponse.json(
@@ -327,38 +306,45 @@ export async function DELETE(
       );
     }
 
+    let idsToDelete = [file._id];
     if (file.type === "folder") {
-      const children = await ProjectFileModel.find({
+      const descendants = await ProjectFileModel.find({
         projectId,
-        parentId: fileId,
-        isDeleted: false,
-      });
-      if (children.length > 0) {
+        path: new RegExp(`^${escapeRegExp(file.path)}/`),
+      })
+        .select("_id isDeleted")
+        .lean<Array<{ _id: mongoose.Types.ObjectId; isDeleted: boolean }>>();
+
+      const activeChildren = descendants.filter((item) => !item.isDeleted);
+      if (activeChildren.length > 0 && !recursive) {
         return NextResponse.json(
           { error: "Cannot delete non-empty folder" },
           { status: 400 }
         );
       }
+      idsToDelete = [file._id, ...descendants.map((item) => item._id)];
     }
 
-    await ProjectFileModel.findByIdAndUpdate(fileId, {
-      $set: { isDeleted: true, deletedAt: new Date() },
+    await Promise.all([
+      ProjectFileModel.deleteMany({ _id: { $in: idsToDelete }, projectId }),
+      YjsDocumentModel.deleteMany({ projectId, fileId: { $in: idsToDelete } }),
+    ]);
+
+    await recordActivity({
+      workspaceId,
+      projectId: access.project._id,
+      actorId: user.id,
+      action: file.type === "folder" ? "folder.deleted" : "file.deleted",
+      targetType: "file",
+      targetId: file._id.toString(),
+      summary: `Deleted ${file.type} ${file.path}`,
     });
 
     return NextResponse.json({ success: true });
-  } catch (error) {
+  } catch {
     return NextResponse.json(
       { error: "Failed to delete file" },
       { status: 500 }
     );
   }
-}
-
-async function hashContent(content: string): Promise<string> {
-  const crypto = await import("node:crypto");
-  return crypto.createHash("sha256").update(content).digest("hex");
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
