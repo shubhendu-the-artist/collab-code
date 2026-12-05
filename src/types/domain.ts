@@ -275,5 +275,7 @@ export interface HealthStatusPayload {
     authConfigured: boolean;
     aiConfigured: boolean;
     collabConfigured: boolean;
+    redisConfigured?: boolean;
+    redisConnected?: boolean;
   };
 }

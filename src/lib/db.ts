@@ -34,6 +34,11 @@ export async function connectToDatabase(): Promise<typeof mongoose> {
       .connect(MONGODB_URI, {
         bufferCommands: false,
         serverSelectionTimeoutMS: 5000,
+        socketTimeoutMS: 45000,
+        connectTimeoutMS: 5000,
+        maxPoolSize: 20,
+        minPoolSize: 2,
+        maxIdleTimeMS: 30000,
       })
       .catch((error) => {
         cached.promise = null;

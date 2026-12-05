@@ -6,6 +6,7 @@ import {
   isIgnoredRuntimePath,
 } from "@/lib/constants";
 import { connectToDatabase } from "@/lib/db";
+import { parsePaginationParams } from "@/lib/pagination";
 import { ensureProjectRootFolder, ensureProjectStarterFiles } from "@/lib/project-starter-files";
 import { ensureParentFolders, normalizeVirtualPath } from "@/lib/project-fs";
 import { canManageFiles, canReadFiles } from "@/lib/rbac";
@@ -99,19 +100,31 @@ export async function GET(
 
   const { searchParams } = new URL(request.url);
   const includeContent = searchParams.get("includeContent") === "true";
+  const pathPrefix = searchParams.get("pathPrefix")?.trim();
+  const pagination = parsePaginationParams(request.url, 200, 500);
 
   try {
     await connectToDatabase();
 
-    let files = await ProjectFileModel.find({
+    const baseFilter: Record<string, unknown> = {
       projectId,
       isDeleted: false,
-    })
-      .select(includeContent ? {} : { content: 0 })
-      .sort({ type: -1, name: 1 })
-      .lean<LeanFileDoc[]>();
+    };
+    if (pathPrefix) {
+      const escaped = pathPrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      baseFilter.path = new RegExp(`^${escaped}`);
+    }
 
-    if (files.length === 0) {
+    let query = ProjectFileModel.find(baseFilter)
+      .select(includeContent ? {} : { content: 0 })
+      .sort({ type: -1, name: 1 });
+    if (pagination.isPaginatedRequest) {
+      query = query.skip(pagination.offset).limit(pagination.limit + 1);
+    }
+
+    let files = await query.lean<LeanFileDoc[]>();
+
+    if (files.length === 0 && !pagination.isPaginatedRequest && !pathPrefix) {
       await ensureProjectRootFolder(access.project._id, access.project.name);
       files = await ProjectFileModel.find({
         projectId,
@@ -122,8 +135,14 @@ export async function GET(
         .lean<LeanFileDoc[]>();
     }
 
+    let hasMore = false;
+    if (pagination.isPaginatedRequest && files.length > pagination.limit) {
+      hasMore = true;
+      files = files.slice(0, pagination.limit);
+    }
+
     const visibleFiles = files.filter((file) => !isIgnoredRuntimePath(file.path));
-    const tree = buildFileTree(visibleFiles);
+    const tree = pagination.isPaginatedRequest ? [] : buildFileTree(visibleFiles);
 
     if (includeContent) {
       const flatFiles = visibleFiles.map((file) => ({
@@ -141,10 +160,49 @@ export async function GET(
         createdAt: file.createdAt.toISOString(),
         updatedAt: file.updatedAt.toISOString(),
       }));
-      return NextResponse.json({ files: tree, flatFiles });
+      return NextResponse.json({
+        files: tree,
+        flatFiles,
+        ...(pagination.isPaginatedRequest
+          ? {
+              pagination: {
+                offset: pagination.offset,
+                limit: pagination.limit,
+                hasMore,
+                nextOffset: hasMore ? pagination.offset + pagination.limit : null,
+              },
+            }
+          : {}),
+      });
     }
 
-    return NextResponse.json({ files: tree });
+    return NextResponse.json({
+      files: tree,
+      ...(pagination.isPaginatedRequest
+        ? {
+            items: visibleFiles.map((file) => ({
+              id: file._id.toString(),
+              projectId: file.projectId.toString(),
+              parentId: file.parentId?.toString() ?? null,
+              name: file.name,
+              path: file.path,
+              type: file.type,
+              language: file.language,
+              sizeBytes: file.sizeBytes ?? 0,
+              contentHash: file.contentHash,
+              yjsDocId: file.yjsDocId,
+              createdAt: file.createdAt.toISOString(),
+              updatedAt: file.updatedAt.toISOString(),
+            })),
+            pagination: {
+              offset: pagination.offset,
+              limit: pagination.limit,
+              hasMore,
+              nextOffset: hasMore ? pagination.offset + pagination.limit : null,
+            },
+          }
+        : {}),
+    });
   } catch {
     return NextResponse.json(
       { error: "Failed to fetch file tree" },

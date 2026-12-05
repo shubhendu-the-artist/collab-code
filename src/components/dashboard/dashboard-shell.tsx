@@ -54,7 +54,10 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { useLayoutStore } from "@/stores/layout-store";
-import { getTemplateMetadata, PROJECT_TEMPLATES } from "@/lib/project-templates";
+import {
+  getTemplateMetadata,
+  PROJECT_TEMPLATES,
+} from "@/lib/project-template-metadata";
 import type {
   GroupSummary,
   HealthStatusPayload,

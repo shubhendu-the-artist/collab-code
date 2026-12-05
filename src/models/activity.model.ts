@@ -19,12 +19,10 @@ const activitySchema = new Schema<IActivity>(
       type: Schema.Types.ObjectId,
       ref: "Workspace",
       required: true,
-      index: true,
     },
     projectId: {
       type: Schema.Types.ObjectId,
       ref: "Project",
-      index: true,
     },
     actorId: {
       type: Schema.Types.ObjectId,

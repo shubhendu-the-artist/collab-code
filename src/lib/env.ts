@@ -23,6 +23,14 @@ const serverEnvSchema = publicEnvSchema.extend({
   HOCUSPOCUS_PORT: z.coerce.number().int().positive().default(1234),
   SOCKET_PORT: z.coerce.number().int().positive().default(3001),
   COLLAB_INTERNAL_SECRET: optionalNonEmptyString,
+  REDIS_URL: optionalNonEmptyString,
+  REDIS_KEY_PREFIX: optionalNonEmptyString.transform(
+    (value) => value ?? "devsync:"
+  ),
+  BULLMQ_CONCURRENCY: z.coerce.number().int().min(1).max(50).default(5),
+  LOG_LEVEL: z
+    .enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"])
+    .default("info"),
   NVIDIA_API_BASE_URL: optionalNonEmptyString.transform(
     (value) => value ?? DEFAULT_NVIDIA_BASE_URL
   ),
@@ -32,6 +40,12 @@ const serverEnvSchema = publicEnvSchema.extend({
   ),
   AI_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().default(60000),
   AI_MAX_CONTEXT_FILES: z.coerce.number().int().positive().default(25),
+  AI_CONTEXT_CACHE_TTL_SECONDS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(300),
+  AI_CONTEXT_CHAR_BUDGET: z.coerce.number().int().positive().default(24000),
 });
 
 export type PublicEnv = z.infer<typeof publicEnvSchema>;
@@ -63,6 +77,10 @@ export function getServerEnv(): ServerEnv {
     HOCUSPOCUS_PORT: process.env.HOCUSPOCUS_PORT,
     SOCKET_PORT: process.env.SOCKET_PORT,
     COLLAB_INTERNAL_SECRET: process.env.COLLAB_INTERNAL_SECRET,
+    REDIS_URL: process.env.REDIS_URL,
+    REDIS_KEY_PREFIX: process.env.REDIS_KEY_PREFIX,
+    BULLMQ_CONCURRENCY: process.env.BULLMQ_CONCURRENCY,
+    LOG_LEVEL: process.env.LOG_LEVEL,
     NVIDIA_API_BASE_URL:
       process.env.NVIDIA_API_BASE_URL || process.env.NVIDIA_BASE_URL,
     NVIDIA_API_KEY: process.env.NVIDIA_API_KEY,
@@ -70,6 +88,8 @@ export function getServerEnv(): ServerEnv {
       process.env.NVIDIA_MODEL_ID || process.env.NVIDIA_MODEL,
     AI_REQUEST_TIMEOUT_MS: process.env.AI_REQUEST_TIMEOUT_MS,
     AI_MAX_CONTEXT_FILES: process.env.AI_MAX_CONTEXT_FILES,
+    AI_CONTEXT_CACHE_TTL_SECONDS: process.env.AI_CONTEXT_CACHE_TTL_SECONDS,
+    AI_CONTEXT_CHAR_BUDGET: process.env.AI_CONTEXT_CHAR_BUDGET,
   });
 }
 
@@ -80,5 +100,6 @@ export function getIntegrationStatus() {
     authConfigured: Boolean(env.AUTH_SECRET),
     aiConfigured: Boolean(env.NVIDIA_API_KEY),
     collabConfigured: Boolean(env.COLLAB_INTERNAL_SECRET),
+    redisConfigured: Boolean(env.REDIS_URL),
   };
 }

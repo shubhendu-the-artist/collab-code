@@ -2,22 +2,29 @@ import { connection } from "next/server";
 import { APP_VERSION } from "@/lib/constants";
 import { checkDatabaseConnection } from "@/lib/db";
 import { getIntegrationStatus } from "@/lib/env";
+import { checkRedisConnection } from "@/lib/redis";
 import type { HealthStatusPayload } from "@/types/domain";
 
 export async function GET() {
   await connection();
 
   const integrations = getIntegrationStatus();
-  let databaseConnected: boolean | undefined;
+  const [dbProbe, redisProbe] = await Promise.all([
+    integrations.databaseConfigured
+      ? checkDatabaseConnection()
+      : Promise.resolve(null),
+    integrations.redisConfigured
+      ? checkRedisConnection()
+      : Promise.resolve(null),
+  ]);
 
-  if (integrations.databaseConfigured) {
-    const probe = await checkDatabaseConnection();
-    databaseConnected = probe.connected;
-  }
+  const databaseConnected = dbProbe?.connected;
+  const redisConnected = redisProbe?.connected;
 
   const payload: HealthStatusPayload = {
     status:
-      integrations.databaseConfigured && databaseConnected === false
+      (integrations.databaseConfigured && databaseConnected === false) ||
+      (integrations.redisConfigured && redisConnected === false)
         ? "degraded"
         : "ok",
     service: "devsync-web",
@@ -26,6 +33,7 @@ export async function GET() {
     integrations: {
       ...integrations,
       databaseConnected,
+      redisConnected,
     },
   };
 

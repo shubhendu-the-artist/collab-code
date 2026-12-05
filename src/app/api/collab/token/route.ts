@@ -55,10 +55,13 @@ export async function POST(request: Request) {
 
     const url =
       env.NEXT_PUBLIC_HOCUSPOCUS_URL ?? `ws://localhost:${env.HOCUSPOCUS_PORT}`;
+    const socketUrl =
+      env.NEXT_PUBLIC_SOCKET_URL ?? `http://localhost:${env.SOCKET_PORT}`;
 
     return NextResponse.json({
       token,
       url,
+      socketUrl,
       role: access.role,
       user: {
         id: user.id,

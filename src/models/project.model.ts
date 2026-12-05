@@ -1,4 +1,4 @@
-import mongoose, { Schema, type Document, type Model } from "mongoose";
+ import mongoose, { Schema, type Document, type Model } from "mongoose";
 import {
   PROJECT_TEMPLATE_IDS,
   type ProjectFramework,
@@ -26,6 +26,10 @@ export interface IProject extends Document {
     enableRealtimeCollab: boolean;
   };
   rootFolderId?: mongoose.Types.ObjectId;
+  depsHash?: string;
+  aiSummary?: string;
+  aiSummaryHash?: string;
+  aiSummaryUpdatedAt?: Date;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -36,12 +40,10 @@ const projectSchema = new Schema<IProject>(
       type: Schema.Types.ObjectId,
       ref: "Workspace",
       required: true,
-      index: true,
     },
     groupId: {
       type: Schema.Types.ObjectId,
       ref: "Group",
-      index: true,
     },
     name: {
       type: String,
@@ -104,6 +106,23 @@ const projectSchema = new Schema<IProject>(
       type: Schema.Types.ObjectId,
       ref: "ProjectFile",
     },
+    depsHash: {
+      type: String,
+      trim: true,
+      maxlength: 64,
+    },
+    aiSummary: {
+      type: String,
+      maxlength: 12000,
+    },
+    aiSummaryHash: {
+      type: String,
+      trim: true,
+      maxlength: 64,
+    },
+    aiSummaryUpdatedAt: {
+      type: Date,
+    },
   },
   {
     timestamps: true,
@@ -111,6 +130,7 @@ const projectSchema = new Schema<IProject>(
 );
 
 projectSchema.index({ workspaceId: 1, slug: 1 }, { unique: true });
+projectSchema.index({ workspaceId: 1, updatedAt: -1 });
 projectSchema.index({ workspaceId: 1, createdAt: -1 });
 projectSchema.index({ groupId: 1, createdAt: -1 });
 

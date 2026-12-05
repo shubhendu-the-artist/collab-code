@@ -53,7 +53,6 @@ const messageSchema = new Schema<IMessage>(
       type: Schema.Types.ObjectId,
       ref: "Project",
       required: true,
-      index: true,
     },
     senderId: {
       type: Schema.Types.ObjectId,
@@ -94,7 +93,7 @@ const messageSchema = new Schema<IMessage>(
   }
 );
 
-messageSchema.index({ projectId: 1, createdAt: -1 });
+messageSchema.index({ projectId: 1, deletedAt: 1, createdAt: -1 });
 
 export const MessageModel: Model<IMessage> =
   (mongoose.models.Message as Model<IMessage> | undefined) ??

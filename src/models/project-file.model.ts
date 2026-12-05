@@ -25,7 +25,6 @@ const projectFileSchema = new Schema<IProjectFile>(
       type: Schema.Types.ObjectId,
       ref: "Project",
       required: true,
-      index: true,
     },
     parentId: {
       type: Schema.Types.ObjectId,
@@ -77,7 +76,6 @@ const projectFileSchema = new Schema<IProjectFile>(
     isDeleted: {
       type: Boolean,
       default: false,
-      index: true,
     },
     deletedAt: {
       type: Date,
@@ -90,7 +88,8 @@ const projectFileSchema = new Schema<IProjectFile>(
 
 projectFileSchema.index({ projectId: 1, path: 1 }, { unique: true });
 projectFileSchema.index({ projectId: 1, parentId: 1, name: 1 });
-projectFileSchema.index({ projectId: 1, isDeleted: 1, type: 1 });
+projectFileSchema.index({ projectId: 1, isDeleted: 1, type: -1, name: 1 });
+projectFileSchema.index({ projectId: 1, isDeleted: 1, path: 1 });
 
 export const ProjectFileModel: Model<IProjectFile> =
   (mongoose.models.ProjectFile as Model<IProjectFile> | undefined) ??

@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { connectToDatabase } from "@/lib/db";
+import { parsePaginationParams } from "@/lib/pagination";
 import { requireApiUser } from "@/lib/session";
 import { WorkspaceModel } from "@/models/workspace.model";
 import { MembershipModel } from "@/models/membership.model";
@@ -95,6 +96,8 @@ export async function GET(
 
   if (ctxError) return ctxError;
 
+  const pagination = parsePaginationParams(request.url, 100, 200);
+
   try {
     await connectToDatabase();
 
@@ -113,12 +116,18 @@ export async function GET(
         joinedAt: Date;
       }
 
-    const members = await MembershipModel.find({
+    const rows = await MembershipModel.find({
       workspaceId,
       groupId: { $exists: false },
     })
-        .populate<PopulatedMembership>("userId", "name email avatarColor lastActiveAt")
-        .lean<PopulatedMembership[]>();
+      .sort({ joinedAt: 1 })
+      .skip(pagination.offset)
+      .limit(pagination.limit + 1)
+      .populate<PopulatedMembership>("userId", "name email avatarColor lastActiveAt")
+      .lean<PopulatedMembership[]>();
+
+    const hasMore = rows.length > pagination.limit;
+    const members = hasMore ? rows.slice(0, pagination.limit) : rows;
 
       const formattedMembers = members.map((m) => ({
       id: m._id.toString(),
@@ -131,7 +140,15 @@ export async function GET(
       lastActiveAt: m.userId.lastActiveAt?.toISOString(),
     }));
 
-    return NextResponse.json({ members: formattedMembers });
+    return NextResponse.json({
+      members: formattedMembers,
+      pagination: {
+        offset: pagination.offset,
+        limit: pagination.limit,
+        hasMore,
+        nextOffset: hasMore ? pagination.offset + pagination.limit : null,
+      },
+    });
   } catch (error) {
     return NextResponse.json(
       { error: "Failed to fetch members" },

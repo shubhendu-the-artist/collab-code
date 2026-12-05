@@ -34,7 +34,6 @@ const workspaceSchema = new Schema<IWorkspace>(
       minlength: 2,
       maxlength: 50,
       match: /^[a-z0-9-]+$/,
-      index: true,
     },
     description: {
       type: String,
@@ -45,7 +44,6 @@ const workspaceSchema = new Schema<IWorkspace>(
       type: Schema.Types.ObjectId,
       ref: "User",
       required: true,
-      index: true,
     },
     settings: {
       allowPublicProjects: { type: Boolean, default: false },
@@ -60,7 +58,6 @@ const workspaceSchema = new Schema<IWorkspace>(
       {
         type: Schema.Types.ObjectId,
         ref: "User",
-        index: true,
       },
     ],
   },

@@ -41,9 +41,12 @@ import {
 } from "@/components/ui/tooltip";
 import { DEFAULT_NVIDIA_MODEL_ID } from "@/lib/constants";
 import type { AiMessage } from "@/lib/ai";
+import { useProjectSocket } from "@/hooks/use-project-socket";
 import { useLayoutStore } from "@/stores/layout-store";
+import { useRuntimeMetricsStore } from "@/stores/runtime-metrics-store";
 import { ProjectWorkbench } from "@/components/workspace/project-workbench";
 import type {
+  ChatMessageItem,
   CollaboratorPresence,
   ConnectionStatus,
   LeftSidebarTab,
@@ -86,6 +89,10 @@ export function EditorWorkspaceShell({
   const [aiMessages, setAiMessages] = React.useState<AiMessage[]>([]);
   const [aiError, setAiError] = React.useState<string | null>(null);
   const [aiLoading, setAiLoading] = React.useState(false);
+  const [chatMessages, setChatMessages] = React.useState<ChatMessageItem[]>([]);
+  const [chatDraft, setChatDraft] = React.useState("");
+  const [chatSending, setChatSending] = React.useState(false);
+  const [chatError, setChatError] = React.useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = React.useState(false);
   const [activeSaveStatus, setActiveSaveStatus] =
     React.useState<SaveStatus>(saveStatus);
@@ -96,6 +103,64 @@ export function EditorWorkspaceShell({
   const [projectTemplateName, setProjectTemplateName] = React.useState<
     string | null
   >(null);
+  const runtimeMetrics = useRuntimeMetricsStore();
+  const activeFilePath = useRuntimeMetricsStore(
+    (state) => state.activeFilePath
+  );
+
+  const { connected: socketConnected, sendChatMessage } = useProjectSocket({
+    workspaceId,
+    projectId,
+    enabled: Boolean(workspaceId && projectId),
+    onChatMessage: React.useCallback((message: ChatMessageItem) => {
+      setChatMessages((current) =>
+        current.some((item) => item.id === message.id)
+          ? current
+          : [...current, message]
+      );
+    }, []),
+  });
+
+  React.useEffect(() => {
+    if (!workspaceId || !projectId) {
+      return;
+    }
+    let cancelled = false;
+    void fetch(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/projects/${encodeURIComponent(projectId)}/messages?limit=50`
+    )
+      .then((res) => (res.ok ? res.json() : null))
+      .then((body: { messages?: ChatMessageItem[] } | null) => {
+        if (!cancelled && body?.messages) {
+          setChatMessages(body.messages);
+        }
+      })
+      .catch(() => { });
+    return () => {
+      cancelled = true;
+      setChatMessages([]);
+    };
+  }, [projectId, workspaceId]);
+
+  const handleChatSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const content = chatDraft.trim();
+    if (!content || chatSending || !workspaceId || !projectId) return;
+    setChatSending(true);
+    setChatError(null);
+    try {
+      const ok = await sendChatMessage(content);
+      if (ok) {
+        setChatDraft("");
+      } else {
+        setChatError("Could not send message.");
+      }
+    } catch {
+      setChatError("Could not send message.");
+    } finally {
+      setChatSending(false);
+    }
+  };
   const handleSaveStatusChange = React.useCallback((status: SaveStatus) => {
     setActiveSaveStatus(status);
   }, []);
@@ -150,6 +215,7 @@ export function EditorWorkspaceShell({
         body: JSON.stringify({
           workspaceId,
           projectId,
+          activeFilePath: activeFilePath ?? undefined,
           messages,
           stream: true,
         }),
@@ -375,28 +441,99 @@ export function EditorWorkspaceShell({
               >
                 <div className="flex items-center justify-between border-b border-border px-3 py-1.5 text-[11px] text-muted-foreground">
                   <span>Project channel</span>
-                  <span>Socket.IO pending</span>
+                  <span>
+                    {!workspaceId || !projectId
+                      ? "No project"
+                      : socketConnected
+                        ? "Live (Socket.IO)"
+                        : "HTTP fallback"}
+                  </span>
                 </div>
                 <ScrollArea className="flex-1 min-h-0">
-                  <EmptyState
-                    compact
-                    icon={MessageSquare}
-                    title="No chat session active"
-                    description="Open a project once Socket.IO presence and message history are wired in Phase 6 to message collaborators and share snippets."
-                  />
+                  {chatMessages.length ? (
+                    <div className="space-y-2.5 p-3">
+                      {chatMessages.map((msg) => (
+                        <div
+                          key={msg.id}
+                          className="rounded-md border border-border bg-background/70 p-2 text-xs"
+                        >
+                          <div className="mb-1 flex items-center justify-between gap-2">
+                            <span className="flex items-center gap-1.5 font-medium text-foreground">
+                              <span
+                                className="size-2 rounded-full"
+                                style={{
+                                  backgroundColor:
+                                    msg.sender.avatarColor || "#38bdf8",
+                                }}
+                              />
+                              {msg.sender.name}
+                            </span>
+                            <span className="text-[10px] text-muted-foreground">
+                              {new Date(msg.createdAt).toLocaleTimeString([], {
+                                hour: "2-digit",
+                                minute: "2-digit",
+                              })}
+                            </span>
+                          </div>
+                          <p className="whitespace-pre-wrap break-words text-muted-foreground">
+                            {msg.content}
+                          </p>
+                        </div>
+                      ))}
+                      {chatError ? (
+                        <p role="alert" className="text-xs text-destructive">
+                          {chatError}
+                        </p>
+                      ) : null}
+                    </div>
+                  ) : (
+                    <EmptyState
+                      compact
+                      icon={MessageSquare}
+                      title={
+                        workspaceId && projectId
+                          ? "No messages yet"
+                          : "No chat session active"
+                      }
+                      description={
+                        workspaceId && projectId
+                          ? "Start the conversation with your workspace collaborators."
+                          : "Open a project to message collaborators in real time."
+                      }
+                    />
+                  )}
                 </ScrollArea>
-                <div className="border-t border-border p-2.5">
+                <form
+                  onSubmit={handleChatSubmit}
+                  className="border-t border-border p-2.5"
+                >
                   <div className="flex items-center gap-2">
                     <Input
-                      disabled
-                      placeholder="Open a project to chat..."
+                      value={chatDraft}
+                      onChange={(event) => setChatDraft(event.target.value)}
+                      disabled={chatSending || !workspaceId || !projectId}
+                      placeholder={
+                        workspaceId && projectId
+                          ? "Message project channel..."
+                          : "Open a project to chat..."
+                      }
                       className="h-8 text-xs"
                     />
-                    <Button size="icon-sm" disabled aria-label="Send message">
+                    <Button
+                      type="submit"
+                      size="icon-sm"
+                      disabled={
+                        chatSending ||
+                        !chatDraft.trim() ||
+                        !workspaceId ||
+                        !projectId
+                      }
+                      aria-label="Send message"
+                    >
                       <Send className="size-3.5" />
                     </Button>
                   </div>
-                </div>
+                </form>
               </TabsContent>
 
               <TabsContent value="ai" className="flex flex-1 min-h-0 flex-col">
@@ -416,11 +553,10 @@ export function EditorWorkspaceShell({
                       {aiMessages.map((message, index) => (
                         <div
                           key={`${index}-${message.role}`}
-                          className={`rounded-md border p-2.5 text-xs ${
-                            message.role === "assistant"
+                          className={`rounded-md border p-2.5 text-xs ${message.role === "assistant"
                               ? "border-primary/30 bg-primary/10"
                               : "border-border bg-background/70"
-                          }`}
+                            }`}
                         >
                           <p className="mb-1 font-medium text-muted-foreground">
                             {message.role === "assistant" ? "Nemotron" : "You"}
@@ -494,7 +630,7 @@ export function EditorWorkspaceShell({
           onSaveStatusChange={handleSaveStatusChange}
           onProjectNameChange={handleProjectNameChange}
           onProjectTemplateNameChange={handleProjectTemplateNameChange}
-          onPreviewUrlChange={() => {}}
+          onPreviewUrlChange={() => { }}
           onCollaborationChange={handleCollaborationChange}
         />
       </div>
@@ -527,6 +663,26 @@ export function EditorWorkspaceShell({
               <p className="font-mono text-[11px] text-muted-foreground">
                 {DEFAULT_NVIDIA_MODEL_ID}
               </p>
+            </div>
+            <div className="rounded-md border border-border bg-background/60 p-3 space-y-1.5">
+              <p className="font-medium text-foreground">
+                Runtime &amp; Collaboration Telemetry
+              </p>
+              <div className="grid grid-cols-2 gap-1.5 font-mono text-[11px] text-muted-foreground">
+                <span>Boot: {runtimeMetrics.bootMs !== null ? `${runtimeMetrics.bootMs} ms` : "—"}</span>
+                <span>Mount/Sync: {runtimeMetrics.mountMs !== null ? `${runtimeMetrics.mountMs} ms` : "—"}</span>
+                <span>
+                  Install:{" "}
+                  {runtimeMetrics.installSkipped
+                    ? "0 ms (cached)"
+                    : runtimeMetrics.installMs !== null
+                      ? `${runtimeMetrics.installMs} ms`
+                      : "—"}
+                </span>
+                <span>Preview ready: {runtimeMetrics.previewReadyMs !== null ? `${runtimeMetrics.previewReadyMs} ms` : "—"}</span>
+                <span>Collab sync: {runtimeMetrics.collabLatencyMs !== null ? `${runtimeMetrics.collabLatencyMs} ms` : "—"}</span>
+                <span>JS Heap: {runtimeMetrics.memoryUsedMb !== null ? `${runtimeMetrics.memoryUsedMb} MB` : "—"}</span>
+              </div>
             </div>
           </div>
         </DialogContent>

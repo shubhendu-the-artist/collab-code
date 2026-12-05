@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { connectToDatabase } from "@/lib/db";
+import { decodeDateCursor, parsePaginationParams } from "@/lib/pagination";
 import { requireApiUser } from "@/lib/session";
 import { WorkspaceModel } from "@/models/workspace.model";
 import { MembershipModel } from "@/models/membership.model";
@@ -109,6 +110,9 @@ export async function GET(
     );
   }
 
+  const pagination = parsePaginationParams(request.url, 50, 100);
+  const cursorDate = decodeDateCursor(pagination.cursor);
+
   try {
     await connectToDatabase();
 
@@ -135,11 +139,24 @@ export async function GET(
         createdAt: Date;
       }
 
-    const invitations = await InvitationModel.find({ workspaceId })
-        .populate<PopulatedInvitation>("invitedBy", "name email")
-        .populate<PopulatedInvitation>("acceptedBy", "name email")
+    const filter: Record<string, unknown> = { workspaceId };
+    if (cursorDate) {
+      filter.createdAt = { $lt: cursorDate };
+    }
+
+    const rows = await InvitationModel.find(filter)
+      .populate<PopulatedInvitation>("invitedBy", "name email")
+      .populate<PopulatedInvitation>("acceptedBy", "name email")
       .sort({ createdAt: -1 })
-        .lean<PopulatedInvitation[]>();
+      .skip(cursorDate ? 0 : pagination.offset)
+      .limit(pagination.limit + 1)
+      .lean<PopulatedInvitation[]>();
+
+    const hasMore = rows.length > pagination.limit;
+    const invitations = hasMore ? rows.slice(0, pagination.limit) : rows;
+    const nextCursor = hasMore
+      ? invitations[invitations.length - 1]?.createdAt.toISOString() ?? null
+      : null;
 
       const formattedInvitations = invitations.map((inv) => ({
       id: inv._id.toString(),
@@ -170,7 +187,14 @@ export async function GET(
       createdAt: inv.createdAt.toISOString(),
     }));
 
-    return NextResponse.json({ invitations: formattedInvitations });
+    return NextResponse.json({
+      invitations: formattedInvitations,
+      pagination: {
+        limit: pagination.limit,
+        hasMore,
+        nextCursor,
+      },
+    });
   } catch (error) {
     return NextResponse.json(
       { error: "Failed to fetch invitations" },

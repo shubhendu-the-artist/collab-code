@@ -37,6 +37,19 @@ Next.js app.
    The app remains usable without Hocuspocus, but real-time editing will not
    connect.
 
+5. Optional realtime & background scalability services (Socket.IO chat/file
+   events, BullMQ background worker, and Redis caching/pub-sub):
+
+   ```sh
+   npm run socket
+   npm run worker
+   ```
+
+   Set `REDIS_URL` in `.env.local` to enable the `@socket.io/redis-adapter`,
+   Hocuspocus cross-instance Yjs pub/sub, Redis project-access/AI-summary
+   caching, and BullMQ background workers. Without `REDIS_URL`, Next.js and
+   Socket.IO fall back gracefully to single-node mode.
+
 Open `http://localhost:3000`. To activate Nemotron, configure `NVIDIA_API_KEY`.
 `NVIDIA_BASE_URL` and `NVIDIA_MODEL` are supported; the existing
 `NVIDIA_API_BASE_URL` and `NVIDIA_MODEL_ID` names remain compatible and take
@@ -70,20 +83,23 @@ database server; use a configured remote database when a project requires one.
 
 ## Current service boundaries
 
-- Hocuspocus persists Yjs document state and file text in MongoDB. It is a
-  separate process, not a WebContainer runtime.
-- The AI agent currently has project-scoped list/read/write file tools and
-  enforces workspace permissions and credential-file exclusions. File writes
-  are currently applied directly; an AI diff approval workflow and execution
-  tools such as `run_tests` are not yet implemented.
-- The workspace chat panel is not connected to a Socket.IO server or message
-  API yet. Socket.IO dependencies and message persistence models alone do not
-  provide live chat.
+- Hocuspocus persists Yjs document state and source file text in MongoDB and
+  supports horizontal pub/sub scaling via Redis (`REDIS_URL`). It excludes
+  `node_modules` and build directories.
+- Socket.IO (`server/socket.ts`) handles real-time project chat (`MessageModel`)
+  and source-file change notifications (`files:changed`), scaling horizontally
+  via `@socket.io/redis-adapter` when `REDIS_URL` is set.
+- BullMQ (`server/worker.ts`) processes background activity logging, AI context
+  summary refreshes, and project cleanup jobs when `REDIS_URL` is configured.
+- The AI agent uses cached project summaries, selective file context, and
+  streaming SSE responses alongside project-scoped list/read/write file tools.
+  See `docs/ARCHITECTURE_OPTIMIZATIONS.md` for full architectural details.
 
 ## Validation
 
 ```sh
 npm run typecheck
 npm run lint
+npm run benchmark
 npm run build
 ```

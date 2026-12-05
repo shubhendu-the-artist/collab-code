@@ -9,13 +9,19 @@ import {
   requestAiCompletion,
   type AiMessage,
 } from "@/lib/ai";
+import {
+  buildAndCacheProjectSummary,
+  selectRelevantProjectFiles,
+} from "@/lib/ai-context";
+import { detectLanguageFromFilename, isIgnoredRuntimePath } from "@/lib/constants";
 import { connectToDatabase } from "@/lib/db";
+import { enqueueBackgroundJob } from "@/lib/queue";
 import { canManageFiles, canReadFiles } from "@/lib/rbac";
+import { publishProjectEvent } from "@/lib/redis";
 import { MembershipModel } from "@/models/membership.model";
 import { ProjectFileModel } from "@/models/project-file.model";
 import { ProjectModel } from "@/models/project.model";
 import { WorkspaceModel } from "@/models/workspace.model";
-import { detectLanguageFromFilename } from "@/lib/constants";
 import type { WorkspaceRole } from "@/types/domain";
 
 const MAX_FILE_CONTENT = 40_000;
@@ -45,15 +51,19 @@ const toolCallSchema = z.object({
 });
 
 const completionSchema = z.object({
-  choices: z.array(
-    z.object({
-      message: z.object({
-        content: z.string().nullable().optional(),
-        tool_calls: z.array(toolCallSchema).optional(),
-      }),
-    })
-  ).min(1),
+  choices: z
+    .array(
+      z.object({
+        message: z.object({
+          content: z.string().nullable().optional(),
+          tool_calls: z.array(toolCallSchema).optional(),
+        }),
+      })
+    )
+    .min(1),
 });
+
+type ToolCallRecord = z.infer<typeof toolCallSchema>;
 
 const tools = [
   {
@@ -144,6 +154,9 @@ function normalizeProjectPath(path: string): string {
     )
   ) {
     throw new Error("Invalid project file path.");
+  }
+  if (isIgnoredRuntimePath(normalized)) {
+    throw new Error("Agent access to build/node_modules directories is disabled.");
   }
   if (isSensitivePath(normalized)) {
     throw new Error("Agent access to credential files is disabled.");
@@ -258,7 +271,7 @@ async function executeProjectTool(
           }>
         >();
       const visibleFiles = allFiles.filter(
-        (file) => !isSensitivePath(file.path)
+        (file) => !isSensitivePath(file.path) && !isIgnoredRuntimePath(file.path)
       );
       const { offset, limit } = parsed.data;
       return JSON.stringify({
@@ -406,7 +419,7 @@ async function executeProjectTool(
 
 function completionMessage(value: unknown): {
   content: string | null;
-  tool_calls: z.infer<typeof toolCallSchema>[];
+  tool_calls: ToolCallRecord[];
 } {
   const parsed = completionSchema.safeParse(value);
   if (!parsed.success) {
@@ -419,25 +432,167 @@ function completionMessage(value: unknown): {
   };
 }
 
-function clientResponse(
-  upstream: Response,
-  filesChanged: boolean,
-  extraHeaders?: HeadersInit
-): Response {
-  const headers = new Headers({
-    "Cache-Control": "no-store, no-transform",
-    "Content-Type": upstream.headers.get("content-type") ?? "application/json",
-    "X-Content-Type-Options": "nosniff",
+interface StreamDeltaToolCall {
+  index?: number;
+  id?: string;
+  type?: "function";
+  function?: {
+    name?: string;
+    arguments?: string;
+  };
+}
+
+function encodeSseContentChunk(text: string): Uint8Array {
+  const payload = JSON.stringify({
+    choices: [{ delta: { content: text } }],
   });
-  new Headers(extraHeaders).forEach((value, key) => headers.set(key, value));
-  if (filesChanged) headers.set("X-AI-Files-Changed", "true");
-  return new Response(upstream.body, { status: 200, headers });
+  return new TextEncoder().encode(`data: ${payload}\n\n`);
+}
+
+async function consumeStreamingRound(
+  upstream: Response,
+  onContentToken?: (text: string) => void
+): Promise<{ content: string; tool_calls: ToolCallRecord[] }> {
+  if (!upstream.body) {
+    throw new AiServiceError("AI provider returned an empty response", 502);
+  }
+  const reader = upstream.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let content = "";
+  const toolCallsByIndex = new Map<
+    number,
+    { id: string; type: "function"; function: { name: string; arguments: string } }
+  >();
+
+  const processEvent = (rawEvent: string) => {
+    for (const line of rawEvent.split("\n")) {
+      if (!line.startsWith("data:")) continue;
+      const data = line.slice(5).trim();
+      if (!data || data === "[DONE]") continue;
+      try {
+        const chunk = JSON.parse(data) as {
+          choices?: Array<{
+            delta?: {
+              content?: string | null;
+              tool_calls?: StreamDeltaToolCall[];
+            };
+          }>;
+        };
+        const delta = chunk.choices?.[0]?.delta;
+        if (delta?.content) {
+          content += delta.content;
+          onContentToken?.(delta.content);
+        }
+        if (Array.isArray(delta?.tool_calls)) {
+          for (const tc of delta.tool_calls) {
+            const idx = tc.index ?? 0;
+            const current = toolCallsByIndex.get(idx) ?? {
+              id: tc.id ?? `call_${idx}`,
+              type: "function" as const,
+              function: { name: "", arguments: "" },
+            };
+            if (tc.id) current.id = tc.id;
+            if (tc.function?.name) current.function.name += tc.function.name;
+            if (tc.function?.arguments) {
+              current.function.arguments += tc.function.arguments;
+            }
+            toolCallsByIndex.set(idx, current);
+          }
+        }
+      } catch {
+        // Ignore malformed SSE chunk
+      }
+    }
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    buffer += decoder.decode(value, { stream: !done });
+    const events = buffer.split(/\r?\n\r?\n/);
+    buffer = events.pop() ?? "";
+    for (const evt of events) processEvent(evt);
+    if (done) break;
+  }
+  if (buffer.trim()) processEvent(buffer);
+
+  const tool_calls = Array.from(toolCallsByIndex.entries())
+    .sort(([a], [b]) => a - b)
+    .map(([, call]) => call)
+    .filter((call) => call.function.name.length > 0);
+
+  return { content, tool_calls };
+}
+
+async function buildInitialMessages(
+  project: AgentProject,
+  canWrite: boolean,
+  userMessages: AiMessage[],
+  activeFilePath?: string
+): Promise<AiMessage[]> {
+  const latestUserQuery =
+    [...userMessages]
+      .reverse()
+      .find((m) => m.role === "user")?.content ?? "";
+
+  const [summary, relevantFiles] = await Promise.all([
+    buildAndCacheProjectSummary(project.id.toString()).catch(() => null),
+    selectRelevantProjectFiles({
+      projectId: project.id.toString(),
+      queryText: latestUserQuery,
+      activeFilePath,
+    }).catch(() => []),
+  ]);
+
+  const contextSections: string[] = [];
+  if (summary) {
+    contextSections.push(`Cached Project Context:\n${summary.summaryText}`);
+  }
+  if (relevantFiles.length > 0) {
+    const snippets = relevantFiles
+      .map(
+        (f) =>
+          `--- ${f.path} ---\n${redactSensitiveContent(f.content)}`
+      )
+      .join("\n\n");
+    contextSections.push(
+      `Preloaded Relevant Source Files (use read_project_file only for files not shown below):\n${snippets}`
+    );
+  }
+
+  const baseSystemPrompt = [
+    `You are the coding agent for project "${project.name}".`,
+    "Use the preloaded project summary and files first; call read_project_file or list_project_files only for missing details.",
+    "When asked to create or change files, use write_project_file; changes are saved automatically.",
+    "Never claim a file was changed unless the write tool confirms success.",
+    "Never read or write credential files or secrets. Do not execute code, shell commands, or tools other than the provided project file tools.",
+    canWrite
+      ? "You may read and write files in this project only."
+      : "This user is read-only. You may inspect project files but must not attempt file changes.",
+  ].join(" ");
+
+  const messages: AiMessage[] = [
+    { role: "system", content: baseSystemPrompt },
+  ];
+  if (contextSections.length > 0) {
+    messages.push({
+      role: "developer",
+      content: contextSections.join("\n\n"),
+    });
+  }
+  messages.push(
+    ...userMessages.filter(
+      (message) => message.role !== "system" && message.role !== "developer"
+    )
+  );
+  return messages;
 }
 
 export async function createProjectAgentResponse(
   input: {
     workspaceId: string;
     projectId: string;
+    activeFilePath?: string;
     messages: AiMessage[];
     stream: boolean;
   },
@@ -450,109 +605,118 @@ export async function createProjectAgentResponse(
     userId
   );
   const canWrite = canManageFiles(project.role);
-  const messages: AiMessage[] = [
-    {
-      role: "system",
-      content: [
-        `You are the coding agent for project "${project.name}".`,
-        "Use project file tools to inspect relevant code before proposing project-specific answers or edits.",
-        "When asked to create or change files, use write_project_file; changes are saved automatically.",
-        "Never claim a file was changed unless the write tool confirms success.",
-        "Never read or write credential files or secrets. Do not execute code, shell commands, or tools other than the provided project file tools.",
-        canWrite
-          ? "You may read and write files in this project only."
-          : "This user is read-only. You may inspect project files but must not attempt file changes.",
-      ].join(" "),
-    },
-    ...input.messages.filter(
-      (message) => message.role !== "system" && message.role !== "developer"
-    ),
-  ];
+  const messages = await buildInitialMessages(
+    project,
+    canWrite,
+    input.messages,
+    input.activeFilePath
+  );
+  const activeTools = canWrite
+    ? tools
+    : tools.filter((tool) => tool.function.name !== "write_project_file");
 
-  let toolCallsUsed = 0;
-  let filesChanged = false;
-  let finalDraft = "";
-  let finished = false;
+  if (!input.stream) {
+    let toolCallsUsed = 0;
+    let filesChanged = false;
+    let finalDraft = "";
+    let finished = false;
 
-  for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
-    const requestBody: Record<string, unknown> = {
-      messages,
-      tools: canWrite
-        ? tools
-        : tools.filter(
-            (tool) => tool.function.name !== "write_project_file"
-          ),
-      tool_choice: "auto",
-      stream: false,
-    };
-    const upstream = await requestAiCompletion(requestBody, signal);
-    if (!upstream.ok) {
-      const errorBody = await upstream.clone().text();
-      if (isUnsupportedToolError(upstream.status, errorBody)) {
+    for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
+      const upstream = await requestAiCompletion(
+        {
+          messages,
+          tools: activeTools,
+          tool_choice: "auto",
+          stream: false,
+        },
+        signal
+      );
+      if (!upstream.ok) {
+        const errorBody = await upstream.clone().text();
+        if (isUnsupportedToolError(upstream.status, errorBody)) {
+          throw new AiServiceError(
+            "The configured NVIDIA model or deployment does not support project tools",
+            501
+          );
+        }
+        throw new AiServiceError("AI provider rejected the agent request", 502);
+      }
+
+      const completion = completionMessage(await upstream.json());
+      if (!completion.tool_calls.length) {
+        finalDraft = completion.content ?? "";
+        finished = true;
+        break;
+      }
+      if (toolCallsUsed + completion.tool_calls.length > MAX_TOOL_CALLS) {
         throw new AiServiceError(
-          "The configured NVIDIA model or deployment does not support project tools",
-          501
+          "The agent reached its file-operation limit; try a smaller task",
+          422
         );
       }
-      throw new AiServiceError("AI provider rejected the agent request", 502);
+
+      messages.push({
+        role: "assistant",
+        content: completion.content,
+        tool_calls: completion.tool_calls,
+      });
+
+      const results = await Promise.all(
+        completion.tool_calls.map(async (call) => {
+          toolCallsUsed += 1;
+          const result = await executeProjectTool(
+            call.function.name,
+            call.function.arguments,
+            project,
+            canWrite
+          );
+          if (
+            call.function.name === "write_project_file" &&
+            !JSON.parse(result).error
+          ) {
+            filesChanged = true;
+          }
+          return { id: call.id, result };
+        })
+      );
+
+      for (const item of results) {
+        messages.push({
+          role: "tool",
+          tool_call_id: item.id,
+          content: item.result,
+        });
+      }
     }
 
-    const completion = completionMessage(await upstream.json());
-    const calls = completion.tool_calls;
-    if (!calls.length) {
-      finalDraft = completion.content ?? "";
-      finished = true;
-      break;
-    }
-    if (toolCallsUsed + calls.length > MAX_TOOL_CALLS) {
+    if (!finished) {
       throw new AiServiceError(
-        "The agent reached its file-operation limit; try a smaller task",
+        "The agent reached its tool-use limit; try a smaller task",
         422
       );
     }
 
-    const assistantMessage: AiMessage = {
-      role: "assistant",
-      content: completion.content,
-      tool_calls: calls,
-    };
-    messages.push(assistantMessage);
-
-    for (const call of calls) {
-      toolCallsUsed += 1;
-      const result = await executeProjectTool(
-        call.function.name,
-        call.function.arguments,
-        project,
-        canWrite
+    if (filesChanged) {
+      void enqueueBackgroundJob(
+        { name: "ai.refresh-summary", data: { projectId: input.projectId } },
+        { jobId: `ai-summary-${input.projectId}`, delay: 500 }
       );
-      if (
-        call.function.name === "write_project_file" &&
-        !JSON.parse(result).error
-      ) {
-        filesChanged = true;
-      }
-      messages.push({
-        role: "tool",
-        tool_call_id: call.id,
-        content: result,
+      void publishProjectEvent(input.projectId, {
+        type: "files:changed",
+        payload: {
+          paths: [],
+          deletedPaths: [],
+          updatedByUserId: userId,
+          updatedByName: "Nemotron AI",
+          source: "ai-agent",
+          timestamp: new Date().toISOString(),
+        },
       });
     }
-  }
 
-  if (!finished) {
-    throw new AiServiceError(
-      "The agent reached its tool-use limit; try a smaller task",
-      422
-    );
-  }
-
-  if (!input.stream) {
     return Response.json(
       {
-        choices: [
-          { message: { role: "assistant", content: finalDraft } },
-        ],
+        choices: [{ message: { role: "assistant", content: finalDraft } }],
       },
       {
         headers: {
@@ -563,53 +727,177 @@ export async function createProjectAgentResponse(
     );
   }
 
-  messages.push({
-    role: "developer",
-    content:
-      "The project file operations are complete. Summarize the result accurately and concisely. Do not request or imply more tool use.",
+  // True streaming loop: streams tokens on every round directly to client
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      let toolCallsUsed = 0;
+      let filesChanged = false;
+      let finished = false;
+      let streamingSupported = true;
+
+      try {
+        for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
+          let upstream = await requestAiCompletion(
+            {
+              messages,
+              tools: activeTools,
+              tool_choice: "auto",
+              stream: streamingSupported,
+            },
+            signal
+          );
+
+          if (
+            !upstream.ok &&
+            streamingSupported &&
+            isUnsupportedStreamingError(
+              upstream.status,
+              await upstream.clone().text()
+            )
+          ) {
+            streamingSupported = false;
+            upstream = await requestAiCompletion(
+              {
+                messages,
+                tools: activeTools,
+                tool_choice: "auto",
+                stream: false,
+              },
+              signal
+            );
+          }
+
+          if (!upstream.ok) {
+            const errorBody = await upstream.clone().text();
+            if (isUnsupportedToolError(upstream.status, errorBody)) {
+              throw new AiServiceError(
+                "The configured NVIDIA model or deployment does not support project tools",
+                501
+              );
+            }
+            throw new AiServiceError("AI provider rejected the agent request", 502);
+          }
+
+          let roundContent = "";
+          let calls: ToolCallRecord[] = [];
+
+          if (
+            streamingSupported &&
+            upstream.headers.get("content-type")?.includes("text/event-stream")
+          ) {
+            const parsed = await consumeStreamingRound(upstream, (token) => {
+              controller.enqueue(encodeSseContentChunk(token));
+            });
+            roundContent = parsed.content;
+            calls = parsed.tool_calls;
+          } else {
+            const completion = completionMessage(await upstream.json());
+            roundContent = completion.content ?? "";
+            calls = completion.tool_calls;
+            if (!calls.length && roundContent) {
+              controller.enqueue(encodeSseContentChunk(roundContent));
+            }
+          }
+
+          if (!calls.length) {
+            finished = true;
+            break;
+          }
+
+          if (toolCallsUsed + calls.length > MAX_TOOL_CALLS) {
+            throw new AiServiceError(
+              "The agent reached its file-operation limit; try a smaller task",
+              422
+            );
+          }
+
+          messages.push({
+            role: "assistant",
+            content: roundContent || null,
+            tool_calls: calls,
+          });
+
+          const results = await Promise.all(
+            calls.map(async (call) => {
+              toolCallsUsed += 1;
+              const result = await executeProjectTool(
+                call.function.name,
+                call.function.arguments,
+                project,
+                canWrite
+              );
+              if (
+                call.function.name === "write_project_file" &&
+                !JSON.parse(result).error
+              ) {
+                filesChanged = true;
+              }
+              return { id: call.id, result };
+            })
+          );
+
+          for (const item of results) {
+            messages.push({
+              role: "tool",
+              tool_call_id: item.id,
+              content: item.result,
+            });
+          }
+        }
+
+        if (!finished) {
+          controller.enqueue(
+            encodeSseContentChunk(
+              "\n\n[Stopped after reaching the maximum tool-call limit.]"
+            )
+          );
+        }
+
+        if (filesChanged) {
+          void enqueueBackgroundJob(
+            { name: "ai.refresh-summary", data: { projectId: input.projectId } },
+            { jobId: `ai-summary-${input.projectId}`, delay: 500 }
+          );
+          void publishProjectEvent(input.projectId, {
+            type: "files:changed",
+            payload: {
+              paths: [],
+              deletedPaths: [],
+              updatedByUserId: userId,
+              updatedByName: "Nemotron AI",
+              source: "ai-agent",
+              timestamp: new Date().toISOString(),
+            },
+          });
+        }
+
+        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        controller.close();
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : "AI stream failed unexpectedly";
+        controller.enqueue(encodeSseContentChunk(`\n\n[Error: ${message}]`));
+        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        controller.close();
+      }
+    },
   });
-  const finalResponse = await requestAiCompletion(
-    { messages, stream: true },
-    signal
-  );
-  if (
-    !finalResponse.ok &&
-    isUnsupportedStreamingError(
-      finalResponse.status,
-      await finalResponse.clone().text()
-    )
-  ) {
-    return Response.json(
-      {
-        choices: [
-          { message: { role: "assistant", content: finalDraft } },
-        ],
-      },
-      {
-        headers: {
-          "Cache-Control": "no-store",
-          "X-AI-Streaming-Fallback": "true",
-          ...(filesChanged ? { "X-AI-Files-Changed": "true" } : {}),
-        },
-      }
-    );
-  }
-  if (!finalResponse.ok) {
-    throw new AiServiceError("AI provider failed to produce the final response", 502);
-  }
-  if (!finalResponse.body) {
-    throw new AiServiceError("AI provider returned an empty response", 502);
-  }
-  return clientResponse(
-    finalResponse,
-    filesChanged,
-    filesChanged ? { "X-AI-Files-Changed": "true" } : undefined
-  );
+
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      "Cache-Control": "no-store, no-transform",
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
 }
 
 export const projectAgentRequestSchema = z.object({
   workspaceId: z.string().regex(/^[a-f\d]{24}$/i),
   projectId: z.string().regex(/^[a-f\d]{24}$/i),
+  activeFilePath: z.string().max(1024).optional(),
   messages: z.array(aiMessageSchema).min(1).max(40),
   stream: z.boolean().default(true),
 });

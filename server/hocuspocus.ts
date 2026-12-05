@@ -1,12 +1,19 @@
+import "dotenv/config";
 import { createHash } from "node:crypto";
 import { Server } from "@hocuspocus/server";
 import * as Y from "yjs";
 import { verifyCollabToken, type CollabTokenPayload } from "../src/lib/collab-token";
+import { isIgnoredRuntimePath } from "../src/lib/constants";
 import { connectToDatabase } from "../src/lib/db";
 import { getServerEnv } from "../src/lib/env";
+import { getServiceLogger } from "../src/lib/logger";
+import { enqueueBackgroundJob } from "../src/lib/queue";
 import { canManageFiles } from "../src/lib/rbac";
+import { createRedisConnection, getRedisKey } from "../src/lib/redis";
 import { ProjectFileModel } from "../src/models/project-file.model";
 import { YjsDocumentModel } from "../src/models/yjs-document.model";
+
+const log = getServiceLogger("hocuspocus");
 
 interface CollabConnectionContext {
   user: CollabTokenPayload;
@@ -15,6 +22,7 @@ interface CollabConnectionContext {
 }
 
 const DOC_NAME_REGEX = /^project:([a-f\d]{24}):file:([a-f\d]{24})$/i;
+const INSTANCE_ID = `${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
 
 function parseDocumentName(docName: string): {
   projectId: string;
@@ -26,11 +34,18 @@ function parseDocumentName(docName: string): {
 }
 
 const env = getServerEnv();
+const lastSavedHashByDoc = new Map<string, string>();
+
+const redisPub = createRedisConnection();
+const redisSub = createRedisConnection();
 
 const server = new Server<CollabConnectionContext>({
   port: env.HOCUSPOCUS_PORT,
   debounce: 1000,
   maxDebounce: 5000,
+  flushDelay: 0,
+  unloadImmediately: false,
+  quiet: true,
 
   async onAuthenticate(data) {
     const payload = verifyCollabToken(data.token);
@@ -62,31 +77,61 @@ const server = new Server<CollabConnectionContext>({
 
     await connectToDatabase();
 
-    const persisted = await YjsDocumentModel.findOne({
-      docName: data.documentName,
-    }).lean<{ state: Buffer } | null>();
-
-    if (persisted?.state) {
-      const update = new Uint8Array(persisted.state);
-      Y.applyUpdate(data.document, update);
-      return data.document;
-    }
-
     const file = await ProjectFileModel.findOne({
       _id: parsedDoc.fileId,
       projectId: parsedDoc.projectId,
       type: "file",
       isDeleted: false,
-    }).lean<{ content?: string } | null>();
+    })
+      .select("path content contentHash")
+      .lean<{ path: string; content?: string; contentHash?: string } | null>();
 
-    if (file?.content) {
+    if (!file || isIgnoredRuntimePath(file.path)) {
+      throw new Error("Only active source files can be synchronized");
+    }
+
+    const persisted = await YjsDocumentModel.findOne({
+      docName: data.documentName,
+    })
+      .select("state")
+      .lean<{ state: Buffer } | null>();
+
+    if (persisted?.state) {
+      const update = new Uint8Array(persisted.state);
+      Y.applyUpdate(data.document, update);
+      const currentHash = createHash("sha256")
+        .update(data.document.getText("monaco").toString(), "utf8")
+        .digest("hex");
+      lastSavedHashByDoc.set(data.documentName, currentHash);
+      return data.document;
+    }
+
+    if (file.content) {
       const ytext = data.document.getText("monaco");
       if (ytext.length === 0) {
         ytext.insert(0, file.content);
       }
+      if (file.contentHash) {
+        lastSavedHashByDoc.set(data.documentName, file.contentHash);
+      }
     }
 
     return data.document;
+  },
+
+  async onChange(data) {
+    if (!redisPub) return;
+    const origin = data.transactionOrigin as { source?: string } | undefined;
+    if (origin?.source === "redis") return;
+
+    const payload = JSON.stringify({
+      instanceId: INSTANCE_ID,
+      documentName: data.documentName,
+      updateBase64: Buffer.from(data.update).toString("base64"),
+    });
+    void redisPub
+      .publish(getRedisKey(`yjs:${data.documentName}`), payload)
+      .catch(() => {});
   },
 
   async onStoreDocument(data) {
@@ -95,11 +140,17 @@ const server = new Server<CollabConnectionContext>({
 
     await connectToDatabase();
 
-    const state = Buffer.from(Y.encodeStateAsUpdate(data.document));
     const textContent = data.document.getText("monaco").toString();
     const contentHash = createHash("sha256")
       .update(textContent, "utf8")
       .digest("hex");
+
+    // Skip database write if content hasn't changed since last persist
+    if (lastSavedHashByDoc.get(data.documentName) === contentHash) {
+      return;
+    }
+
+    const state = Buffer.from(Y.encodeStateAsUpdate(data.document));
     const sizeBytes = Buffer.byteLength(textContent, "utf8");
     const updatedBy = data.lastContext?.user?.userId;
 
@@ -134,9 +185,66 @@ const server = new Server<CollabConnectionContext>({
         }
       ),
     ]);
+
+    lastSavedHashByDoc.set(data.documentName, contentHash);
+    void enqueueBackgroundJob(
+      {
+        name: "ai.refresh-summary",
+        data: { projectId: parsedDoc.projectId },
+      },
+      { jobId: `ai-summary-${parsedDoc.projectId}`, delay: 5000 }
+    );
+  },
+
+  async afterUnloadDocument(data) {
+    lastSavedHashByDoc.delete(data.documentName);
   },
 });
 
+if (redisSub) {
+  const pattern = getRedisKey("yjs:*");
+  void redisSub.psubscribe(pattern).catch((err) => {
+    log.warn({ err: err.message }, "Failed to subscribe to Redis Yjs channel");
+  });
+
+  redisSub.on("pmessage", (_pattern, _channel, raw) => {
+    try {
+      const msg = JSON.parse(raw) as {
+        instanceId?: string;
+        documentName?: string;
+        updateBase64?: string;
+      };
+      if (
+        !msg.documentName ||
+        !msg.updateBase64 ||
+        msg.instanceId === INSTANCE_ID
+      ) {
+        return;
+      }
+      const doc = server.hocuspocus.documents.get(msg.documentName);
+      if (!doc) return;
+      const update = new Uint8Array(Buffer.from(msg.updateBase64, "base64"));
+      Y.applyUpdate(doc, update, { source: "redis" });
+    } catch {
+      // Ignore malformed pub/sub message
+    }
+  });
+}
+
+const shutdown = async () => {
+  log.info("Flushing pending stores and shutting down Hocuspocus...");
+  server.hocuspocus.flushPendingStores();
+  await server.destroy();
+  redisPub?.disconnect();
+  redisSub?.disconnect();
+  process.exit(0);
+};
+process.on("SIGINT", () => void shutdown());
+process.on("SIGTERM", () => void shutdown());
+
 server.listen().then(() => {
-  console.log(`[DevSync Collab] Hocuspocus listening on ws://localhost:${env.HOCUSPOCUS_PORT}`);
+  log.info(
+    { port: env.HOCUSPOCUS_PORT, redisPubSub: Boolean(redisPub && redisSub) },
+    `DevSync Collab Hocuspocus listening on ws://localhost:${env.HOCUSPOCUS_PORT}`
+  );
 });

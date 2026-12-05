@@ -1,9 +1,14 @@
 "use client";
 
 import * as React from "react";
-import { HocuspocusProvider } from "@hocuspocus/provider";
+import {
+  HocuspocusProvider,
+  HocuspocusProviderWebsocket,
+} from "@hocuspocus/provider";
 import type * as Monaco from "monaco-editor";
 import * as Y from "yjs";
+import { getCachedCollabToken } from "@/lib/collab-client-token";
+import { isIgnoredRuntimePath } from "@/lib/constants";
 import type {
   CollaboratorPresence,
   ConnectionStatus,
@@ -14,13 +19,9 @@ export interface UseCollabOptions {
   workspaceId?: string;
   projectId?: string;
   fileId?: string | null;
+  filePath?: string | null;
   currentUser?: SessionUser | null;
   enabled?: boolean;
-}
-
-interface CollabTokenResponse {
-  token: string;
-  url: string;
 }
 
 const EMPTY_COLLABORATORS: CollaboratorPresence[] = [];
@@ -29,6 +30,7 @@ export function useCollab({
   workspaceId,
   projectId,
   fileId,
+  filePath,
   currentUser,
   enabled = true,
 }: UseCollabOptions) {
@@ -39,12 +41,65 @@ export function useCollab({
   const [collaborators, setCollaborators] = React.useState<
     CollaboratorPresence[]
   >([]);
+  const [syncLatencyMs, setSyncLatencyMs] = React.useState<number | null>(null);
 
   const ydocRef = React.useRef<Y.Doc | null>(null);
   const providerRef = React.useRef<HocuspocusProvider | null>(null);
+  const socketProviderRef = React.useRef<{
+    key: string;
+    ws: HocuspocusProviderWebsocket;
+  } | null>(null);
+  const currentUserRef = React.useRef(currentUser);
+  React.useEffect(() => {
+    currentUserRef.current = currentUser;
+  }, [currentUser]);
+
+  const isSourceFile =
+    Boolean(filePath) ? !isIgnoredRuntimePath(filePath!) : true;
+
+  // Manage one shared WebSocket connection per (workspaceId, projectId)
+  React.useEffect(() => {
+    if (!enabled || !workspaceId || !projectId) {
+      socketProviderRef.current?.ws.destroy();
+      socketProviderRef.current = null;
+      return;
+    }
+
+    let cancelled = false;
+    const projectKey = `${workspaceId}:${projectId}`;
+
+    void getCachedCollabToken(workspaceId, projectId)
+      .then((info) => {
+        if (cancelled) return;
+        if (socketProviderRef.current?.key === projectKey) return;
+        socketProviderRef.current?.ws.destroy();
+        const ws = new HocuspocusProviderWebsocket({
+          url: info.url,
+        });
+        socketProviderRef.current = { key: projectKey, ws };
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setConnectionStatus("offline");
+          setError(
+            err instanceof Error
+              ? err.message
+              : "Failed to initialize collaboration socket"
+          );
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      if (socketProviderRef.current?.key === projectKey) {
+        socketProviderRef.current.ws.destroy();
+        socketProviderRef.current = null;
+      }
+    };
+  }, [enabled, workspaceId, projectId]);
 
   React.useEffect(() => {
-    if (!enabled || !workspaceId || !projectId || !fileId) {
+    if (!enabled || !workspaceId || !projectId || !fileId || !isSourceFile) {
       return;
     }
 
@@ -52,30 +107,33 @@ export function useCollab({
     let activeProvider: HocuspocusProvider | null = null;
     const ydoc = new Y.Doc();
     ydocRef.current = ydoc;
+    const syncStartAt = performance.now();
 
     const connect = async () => {
       setConnectionStatus("connecting");
       setError(null);
       try {
-        const res = await fetch("/api/collab/token", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ workspaceId, projectId }),
-        });
-        if (!res.ok) {
-          throw new Error("Failed to obtain collaboration token");
-        }
-        const data = (await res.json()) as CollabTokenResponse;
+        const info = await getCachedCollabToken(workspaceId, projectId);
         if (cancelled) {
           ydoc.destroy();
           return;
         }
 
+        const projectKey = `${workspaceId}:${projectId}`;
+        if (!socketProviderRef.current || socketProviderRef.current.key !== projectKey) {
+          socketProviderRef.current?.ws.destroy();
+          socketProviderRef.current = {
+            key: projectKey,
+            ws: new HocuspocusProviderWebsocket({ url: info.url }),
+          };
+        }
+
         const provider = new HocuspocusProvider({
-          url: data.url,
+          websocketProvider: socketProviderRef.current.ws,
           name: `project:${projectId}:file:${fileId}`,
           document: ydoc,
-          token: data.token,
+          token: info.token,
+          flushDelay: 40,
           onStatus: ({ status }) => {
             if (cancelled) return;
             if (status === "connected") {
@@ -87,11 +145,15 @@ export function useCollab({
             }
           },
           onSynced: ({ state }) => {
-            if (!cancelled) setIsSynced(state);
+            if (cancelled) return;
+            setIsSynced(state);
+            if (state) {
+              setSyncLatencyMs(Math.round(performance.now() - syncStartAt));
+            }
           },
           onAwarenessChange: ({ states }) => {
             if (cancelled) return;
-            const list: CollaboratorPresence[] = [];
+            const byUserId = new Map<string, CollaboratorPresence>();
             for (const state of states) {
               const user = state.user as
                 | {
@@ -102,7 +164,7 @@ export function useCollab({
                   }
                 | undefined;
               if (!user?.id) continue;
-              list.push({
+              byUserId.set(user.id, {
                 userId: user.id,
                 name: user.name ?? "Collaborator",
                 color: user.color ?? "#38bdf8",
@@ -110,15 +172,30 @@ export function useCollab({
                 activeFilePath: user.activeFilePath,
               });
             }
-            setCollaborators(list);
+            const nextList = Array.from(byUserId.values());
+            setCollaborators((prev) => {
+              if (
+                prev.length === nextList.length &&
+                prev.every(
+                  (item, idx) =>
+                    item.userId === nextList[idx].userId &&
+                    item.activeFilePath === nextList[idx].activeFilePath
+                )
+              ) {
+                return prev;
+              }
+              return nextList;
+            });
           },
         });
 
-        if (currentUser) {
+        const user = currentUserRef.current;
+        if (user) {
           provider.setAwarenessField("user", {
-            id: currentUser.id,
-            name: currentUser.name,
-            color: currentUser.avatarColor,
+            id: user.id,
+            name: user.name,
+            color: user.avatarColor,
+            activeFilePath: filePath ?? undefined,
           });
         }
 
@@ -148,7 +225,7 @@ export function useCollab({
       setIsSynced(false);
       setCollaborators([]);
     };
-  }, [enabled, workspaceId, projectId, fileId, currentUser]);
+  }, [enabled, workspaceId, projectId, fileId, filePath, isSourceFile]);
 
   const bindMonaco = React.useCallback(
     async (
@@ -183,14 +260,14 @@ export function useCollab({
     []
   );
 
+  const active = Boolean(enabled && workspaceId && projectId && fileId && isSourceFile);
+
   return {
-    connectionStatus: enabled && workspaceId && projectId && fileId ? connectionStatus : "offline",
-    isSynced: enabled && workspaceId && projectId && fileId ? isSynced : false,
-    collaborators:
-      enabled && workspaceId && projectId && fileId
-        ? collaborators
-        : EMPTY_COLLABORATORS,
-    error: enabled && workspaceId && projectId && fileId ? error : null,
+    connectionStatus: active ? connectionStatus : "offline",
+    isSynced: active ? isSynced : false,
+    collaborators: active ? collaborators : EMPTY_COLLABORATORS,
+    error: active ? error : null,
+    syncLatencyMs: active ? syncLatencyMs : null,
     bindMonaco,
   };
 }

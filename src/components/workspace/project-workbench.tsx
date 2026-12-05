@@ -3,15 +3,11 @@
 import * as React from "react";
 import dynamic from "next/dynamic";
 import {
-  ChevronDown,
-  ChevronRight,
   FileCode2,
   FilePlus,
-  Folder,
   FolderOpen,
   FolderPlus,
   Plus,
-  Pencil,
   Play,
   RefreshCw,
   Search,
@@ -30,21 +26,18 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { ScrollArea } from "@/components/ui/scroll-area";
 import { useLayoutStore } from "@/stores/layout-store";
+import { useRuntimeMetricsStore } from "@/stores/runtime-metrics-store";
 import type { FileNode, SaveStatus } from "@/types/domain";
 import type * as Monaco from "monaco-editor";
+import type { ConsoleMessage } from "@/components/workspace/console-output";
+import { VirtualFileTree } from "@/components/workspace/virtual-file-tree";
+import { detectLanguageFromFilename } from "@/lib/constants";
+import { getTemplateMetadata } from "@/lib/project-template-metadata";
 import {
-  ConsoleOutput,
-  type ConsoleMessage,
-} from "@/components/workspace/console-output";
-import { Preview } from "@/components/workspace/preview";
-import { WebContainerTerminal } from "@/components/workspace/webcontainer-terminal";
-import {
-  detectLanguageFromFilename,
-} from "@/lib/constants";
-import { getTemplateMetadata } from "@/lib/project-templates";
-import { useWebContainer } from "@/hooks/use-webcontainer";
+  useWebContainer,
+  type ExportedRuntimeSnapshot,
+} from "@/hooks/use-webcontainer";
 import type {
   CollaboratorPresence,
   ConnectionStatus,
@@ -54,6 +47,41 @@ import type {
   SessionUser,
 } from "@/types/domain";
 import { useCollab } from "@/hooks/use-collab";
+import {
+  useProjectSocket,
+  type RemoteFileChangeEvent,
+} from "@/hooks/use-project-socket";
+
+const ConsoleOutput = dynamic(
+  () =>
+    import("@/components/workspace/console-output").then(
+      (mod) => mod.ConsoleOutput
+    ),
+  { ssr: false }
+);
+
+const Preview = dynamic(
+  () =>
+    import("@/components/workspace/preview").then((mod) => mod.Preview),
+  { ssr: false }
+);
+
+const WebContainerTerminal = dynamic(
+  () =>
+    import("@/components/workspace/webcontainer-terminal").then(
+      (mod) => mod.WebContainerTerminal
+    ),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="flex h-full items-center px-4 font-mono text-xs text-muted-foreground">
+        Loading terminal...
+      </div>
+    ),
+  }
+);
+
+const registeredHtmlCompletionMonaco = new WeakSet<typeof Monaco>();
 
 const PREVIEW_TAB_ID = "__preview__";
 const BROWSER_CONSOLE_METHODS = [
@@ -380,6 +408,12 @@ export function ProjectWorkbench({
     React.useRef<Monaco.editor.IStandaloneCodeEditor | null>(null);
   const editorModelRef = React.useRef<Monaco.editor.ITextModel | null>(null);
   const collabBindingCleanupRef = React.useRef<(() => void) | null>(null);
+  const liveContentByTabRef = React.useRef<Map<string, string>>(new Map());
+  const contentFlushTimerRef = React.useRef<number | null>(null);
+  const setRuntimeMetrics = useRuntimeMetricsStore((state) => state.setMetrics);
+  const setStoreActiveFilePath = useRuntimeMetricsStore(
+    (state) => state.setActiveFilePath
+  );
 
   const rootFolder = files.find((file) => file.path === "/");
   const activeTab = tabs.find((tab) => tab.id === activeFileId) ?? null;
@@ -842,31 +876,27 @@ export function ProjectWorkbench({
   }, [projectId, workspaceId]);
 
   const persistRuntimeSnapshot = React.useCallback(
-    async (
-      entries: Array<{
-        path: string;
-        type: "file" | "folder";
-        content: string;
-      }>
-    ) => {
+    async (snapshot: ExportedRuntimeSnapshot) => {
       if (!workspaceId || !projectId) return;
-      const persistableEntries = entries.filter(
-        (entry) =>
-          !/(?:^|\/)(?:\.env[^/]*|\.npmrc|\.pypirc|id_rsa|id_ed25519)(?:\/|$)/i.test(
-            entry.path
-          ) && !/\.(?:pem|p12|pfx|key|keystore)$/i.test(entry.path)
-      );
+      const isAllowedRuntimePath = (filePath: string) =>
+        !/(?:^|\/)(?:\.env[^/]*|\.npmrc|\.pypirc|id_rsa|id_ed25519)(?:\/|$)/i.test(
+          filePath
+        ) && !/\.(?:pem|p12|pfx|key|keystore)$/i.test(filePath);
+
       const currentPaths = new Set(
-        persistableEntries
-          .filter((entry) => entry.path !== "/")
-          .map((entry) => entry.path)
+        snapshot.allPaths.filter(isAllowedRuntimePath)
       );
       const removedPaths = [...runtimeTrackedPathsRef.current].filter(
         (path) => !currentPaths.has(path)
       );
-      const upserts = persistableEntries
-        .filter((entry) => entry.type === "file")
+      const upserts = snapshot.changedFiles
+        .filter((entry) => entry.type === "file" && isAllowedRuntimePath(entry.path))
         .map((entry) => ({ path: entry.path, content: entry.content }));
+
+      if (upserts.length === 0 && removedPaths.length === 0) {
+        return;
+      }
+
       const syncUrl = `${projectApi(workspaceId, projectId)}/files/sync`;
       const sendBatches = async <T,>(
         values: T[],
@@ -907,6 +937,7 @@ export function ProjectWorkbench({
     error: runtimeError,
     previewUrl,
     ports,
+    metrics: runtimeMetrics,
     selectPreviewPort,
     bootAndRun,
     restartServer,
@@ -955,14 +986,27 @@ export function ProjectWorkbench({
     isSynced: collabIsSynced,
     collaborators: collabCollaborators,
     error: collabError,
+    syncLatencyMs: collabSyncLatencyMs,
     bindMonaco,
   } = useCollab({
     workspaceId,
     projectId,
     fileId: activeTab?.id,
+    filePath: activeTab?.path,
     currentUser,
     enabled: projectRealtimeCollab,
   });
+
+  React.useEffect(() => {
+    setRuntimeMetrics({
+      ...runtimeMetrics,
+      collabLatencyMs: collabSyncLatencyMs ?? runtimeMetrics.collabLatencyMs,
+    });
+  }, [collabSyncLatencyMs, runtimeMetrics, setRuntimeMetrics]);
+
+  React.useEffect(() => {
+    setStoreActiveFilePath(activeTab?.path ?? null);
+  }, [activeTab?.path, setStoreActiveFilePath]);
   const displayedError =
     error ?? (collabError ? `Collaboration: ${collabError}` : null);
 
@@ -1142,6 +1186,22 @@ export function ProjectWorkbench({
       );
   }, [refreshAfterAgent]);
 
+  const { emitFilesChanged } = useProjectSocket({
+    workspaceId,
+    projectId,
+    enabled: projectRealtimeCollab,
+    onFilesChanged: React.useCallback(
+      (evt: RemoteFileChangeEvent) => {
+        if (evt.updatedByUserId === currentUser?.id) return;
+        void refreshFiles();
+        if (runtimeProjectIdRef.current === projectId) {
+          void syncPersistedFilesToRuntime();
+        }
+      },
+      [currentUser?.id, projectId, refreshFiles, syncPersistedFilesToRuntime]
+    ),
+  });
+
   const currentPreviewRoute =
     previewRoute.projectId === projectId ? previewRoute.path : "/";
   const selectedPreviewPort = ports.find(
@@ -1308,6 +1368,22 @@ export function ProjectWorkbench({
     setPreviewError(null);
     setPreviewLoading(true);
     try {
+      if (
+        runtimeProjectIdRef.current === projectId &&
+        projectCategory !== "static"
+      ) {
+        setActiveFileId(PREVIEW_TAB_ID);
+        for (const tab of tabs) {
+          const latest = liveContentByTabRef.current.get(tab.id) ?? tab.content;
+          await syncRuntimeFile(tab.path, latest);
+        }
+        const restarted = await restartServer(runtimeConfig);
+        if (restarted) {
+          setRuntimeLoadedProjectId(projectId);
+          return;
+        }
+      }
+
       const response = await fetch(
         `${projectApi(workspaceId, projectId)}/files?includeContent=true`
       );
@@ -1361,21 +1437,11 @@ export function ProjectWorkbench({
         );
       }
 
-      if (runtimeProjectIdRef.current === projectId) {
-        const restarted = await restartServer(runtimeConfig);
-        if (!restarted) {
-          await bootAndRun(entries, runtimeConfig, {
-            install: true,
-            startDev: true,
-          });
-        }
-      } else {
-        await bootAndRun(entries, runtimeConfig, {
-          install: true,
-          startDev: true,
-        });
-        runtimeProjectIdRef.current = projectId;
-      }
+      await bootAndRun(entries, runtimeConfig, {
+        install: true,
+        startDev: true,
+      });
+      runtimeProjectIdRef.current = projectId;
       setRuntimeLoadedProjectId(projectId);
     } catch (runError) {
       const message =
@@ -1394,6 +1460,8 @@ export function ProjectWorkbench({
     projectCategory,
     restartServer,
     runtimeConfig,
+    syncRuntimeFile,
+    tabs,
     workspaceId,
   ]);
 
@@ -1534,6 +1602,7 @@ export function ProjectWorkbench({
       setDialogAction(null);
       await refreshFiles();
       await syncPersistedFilesToRuntime();
+      emitFilesChanged([body.file.path]);
       if (dialogAction.kind === "create" && dialogAction.type === "file") {
         await openFile(body.file);
       } else if (dialogAction.kind === "rename") {
@@ -1598,6 +1667,7 @@ export function ProjectWorkbench({
       );
       await refreshFiles();
       await syncPersistedFilesToRuntime();
+      emitFilesChanged([], [file.path]);
     } catch (deleteError) {
       setError(
         deleteError instanceof Error ? deleteError.message : "Failed to delete file"
@@ -1605,14 +1675,38 @@ export function ProjectWorkbench({
     }
   };
 
-  const updateContent = (content: string | undefined) => {
-    if (!activeFileId) return;
-    setTabs((current) =>
-      current.map((tab) =>
-        tab.id === activeFileId ? { ...tab, content: content ?? "" } : tab
-      )
-    );
-  };
+  React.useEffect(() => {
+    return () => {
+      if (contentFlushTimerRef.current !== null) {
+        window.clearTimeout(contentFlushTimerRef.current);
+      }
+    };
+  }, []);
+
+  const updateContent = React.useCallback(
+    (content: string | undefined) => {
+      if (!activeFileId) return;
+      const targetTabId = activeFileId;
+      const nextValue = content ?? "";
+      liveContentByTabRef.current.set(targetTabId, nextValue);
+      onSaveStatusChange("unsaved");
+
+      if (contentFlushTimerRef.current !== null) {
+        window.clearTimeout(contentFlushTimerRef.current);
+      }
+      contentFlushTimerRef.current = window.setTimeout(() => {
+        contentFlushTimerRef.current = null;
+        const latest = liveContentByTabRef.current.get(targetTabId);
+        if (latest === undefined) return;
+        setTabs((current) =>
+          current.map((tab) =>
+            tab.id === targetTabId ? { ...tab, content: latest } : tab
+          )
+        );
+      }, 200);
+    },
+    [activeFileId, onSaveStatusChange]
+  );
 
   if (!workspaceId || !projectId) {
     return (
@@ -1684,33 +1778,30 @@ export function ProjectWorkbench({
               {displayedError}
             </p>
           ) : null}
-          <ScrollArea className="min-h-0 flex-1">
+          <div className="min-h-0 flex-1 overflow-hidden">
             {loading ? (
               <p className="p-3 text-xs text-muted-foreground">Loading files...</p>
             ) : rootFolder ? (
-              <div className="p-1.5">
-                <FileTreeRow
-                  file={rootFolder}
-                  level={0}
-                  expandedFolders={expandedFolders}
-                  selectedFolderId={selectedFolderId}
-                  activeFileId={activeFileId}
-                  onToggle={(id) =>
-                    setExpandedFolders((current) => {
-                      const next = new Set(current);
-                      if (next.has(id)) next.delete(id);
-                      else next.add(id);
-                      return next;
-                    })
-                  }
-                  onSelectFolder={(id) => setSelectedFolderId(id)}
-                  onOpenFile={(file) => void openFile(file)}
-                  onRename={(file) =>
-                    showFileDialog({ kind: "rename", file })
-                  }
-                  onDelete={(file) => void deleteFile(file)}
-                />
-              </div>
+              <VirtualFileTree
+                rootFolder={rootFolder}
+                expandedFolders={expandedFolders}
+                selectedFolderId={selectedFolderId}
+                activeFileId={activeFileId}
+                onToggle={(id) =>
+                  setExpandedFolders((current) => {
+                    const next = new Set(current);
+                    if (next.has(id)) next.delete(id);
+                    else next.add(id);
+                    return next;
+                  })
+                }
+                onSelectFolder={(id) => setSelectedFolderId(id)}
+                onOpenFile={(file) => void openFile(file)}
+                onRename={(file) =>
+                  showFileDialog({ kind: "rename", file })
+                }
+                onDelete={(file) => void deleteFile(file)}
+              />
             ) : (
               <EmptyState
                 compact
@@ -1719,7 +1810,7 @@ export function ProjectWorkbench({
                 description="Create a file or folder to get started."
               />
             )}
-          </ScrollArea>
+          </div>
         </aside>
       ) : null}
 
@@ -2047,8 +2138,9 @@ export function ProjectWorkbench({
           ) : activeTab ? (
             <MonacoEditor
               height="100%"
+              path={activeTab.path}
               language={activeTab.language}
-              value={activeTab.content}
+              defaultValue={activeTab.content}
               theme="vs-dark"
               onChange={updateContent}
               onMount={(editor, monaco) => {
@@ -2058,51 +2150,56 @@ export function ProjectWorkbench({
                 editorModelRef.current = model;
                 setEditorReady(true);
 
-                const disposable = monaco.languages.registerCompletionItemProvider(
-                  ["html", "javascript", "typescript", "css", "json", "text", "plaintext"],
-                  {
-                    triggerCharacters: ["<"],
-                    provideCompletionItems: (
-                      model: Monaco.editor.ITextModel,
-                      position: Monaco.Position
-                    ) => {
-                      if (model.getLanguageId() === "html") {
-                        const linePrefix = model
-                          .getLineContent(position.lineNumber)
-                          .slice(0, position.column - 1);
-                        const tagPrefix = /<\/?[a-zA-Z]?[\w-]*$/.exec(
-                          linePrefix
-                        );
-                        if (tagPrefix) {
-                          const tagStartColumn =
-                            tagPrefix.index +
-                            (tagPrefix[0].startsWith("</") ? 3 : 2);
-                          const tagRange = {
-                            startLineNumber: position.lineNumber,
-                            endLineNumber: position.lineNumber,
-                            startColumn: tagStartColumn,
-                            endColumn: position.column,
-                          };
-                          return {
-                            suggestions: HTML_TAGS.map((tag) => ({
-                              label: tag,
-                              kind: monaco.languages.CompletionItemKind.Keyword,
-                              insertText: tag,
-                              range: tagRange,
-                            })),
-                          };
+                if (!registeredHtmlCompletionMonaco.has(monaco)) {
+                  registeredHtmlCompletionMonaco.add(monaco);
+                  monaco.languages.registerCompletionItemProvider(
+                    ["html", "javascript", "typescript", "css", "json", "text", "plaintext"],
+                    {
+                      triggerCharacters: ["<"],
+                      provideCompletionItems: (
+                        currentModel: Monaco.editor.ITextModel,
+                        position: Monaco.Position
+                      ) => {
+                        if (currentModel.getLanguageId() === "html") {
+                          const linePrefix = currentModel
+                            .getLineContent(position.lineNumber)
+                            .slice(0, position.column - 1);
+                          const tagPrefix = /<\/?[a-zA-Z]?[\w-]*$/.exec(
+                            linePrefix
+                          );
+                          if (tagPrefix) {
+                            const tagStartColumn =
+                              tagPrefix.index +
+                              (tagPrefix[0].startsWith("</") ? 3 : 2);
+                            const tagRange = {
+                              startLineNumber: position.lineNumber,
+                              endLineNumber: position.lineNumber,
+                              startColumn: tagStartColumn,
+                              endColumn: position.column,
+                            };
+                            return {
+                              suggestions: HTML_TAGS.map((tag) => ({
+                                label: tag,
+                                kind: monaco.languages.CompletionItemKind.Keyword,
+                                insertText: tag,
+                                range: tagRange,
+                              })),
+                            };
+                          }
                         }
-                      }
 
-                      return { suggestions: [] };
-                    },
-                  }
-                );
+                        return { suggestions: [] };
+                      },
+                    }
+                  );
+                }
 
                 const autoCloseDisposable = editor.onKeyUp((event) => {
+                  const currentModel = editor.getModel();
                   if (
+                    !currentModel ||
                     event.browserEvent.key !== ">" ||
-                    model.getLanguageId() !== "html"
+                    currentModel.getLanguageId() !== "html"
                   ) {
                     return;
                   }
@@ -2110,7 +2207,7 @@ export function ProjectWorkbench({
                   const position = editor.getPosition();
                   if (!position) return;
 
-                  const linePrefix = model
+                  const linePrefix = currentModel
                     .getLineContent(position.lineNumber)
                     .slice(0, position.column - 1);
                   const openingTag = /<([A-Za-z][\w:-]*)\b[^<>]*>$/.exec(
@@ -2124,13 +2221,13 @@ export function ProjectWorkbench({
                     return;
                   }
 
-                  const lineCount = model.getLineCount();
-                  const remainingText = model.getValueInRange(
+                  const lineCount = currentModel.getLineCount();
+                  const remainingText = currentModel.getValueInRange(
                     new monaco.Range(
                       position.lineNumber,
                       position.column,
                       lineCount,
-                      model.getLineMaxColumn(lineCount)
+                      currentModel.getLineMaxColumn(lineCount)
                     )
                   );
                   const closingTagPattern = new RegExp(
@@ -2155,7 +2252,6 @@ export function ProjectWorkbench({
                 });
 
                 return () => {
-                  disposable.dispose();
                   autoCloseDisposable.dispose();
                   collabBindingCleanupRef.current?.();
                   collabBindingCleanupRef.current = null;
@@ -2417,121 +2513,6 @@ export function ProjectWorkbench({
           </form>
         </DialogContent>
       </Dialog>
-    </>
-  );
-}
-
-function FileTreeRow({
-  file,
-  level,
-  expandedFolders,
-  selectedFolderId,
-  activeFileId,
-  onToggle,
-  onSelectFolder,
-  onOpenFile,
-  onRename,
-  onDelete,
-}: {
-  file: FileNode;
-  level: number;
-  expandedFolders: Set<string>;
-  selectedFolderId: string | null;
-  activeFileId: string | null;
-  onToggle: (id: string) => void;
-  onSelectFolder: (id: string) => void;
-  onOpenFile: (file: FileNode) => void;
-  onRename: (file: FileNode) => void;
-  onDelete: (file: FileNode) => void;
-}) {
-  const isFolder = file.type === "folder";
-  const expanded = expandedFolders.has(file.id);
-  const isRoot = file.path === "/";
-  const displayName = file.name;
-
-  return (
-    <>
-      <div
-        className={`group flex h-7 items-center gap-1 rounded px-1 text-xs ${
-          isFolder && selectedFolderId === file.id
-            ? "bg-accent text-foreground"
-            : !isFolder && activeFileId === file.id
-              ? "bg-accent/70 text-foreground"
-              : "text-muted-foreground hover:bg-accent/50 hover:text-foreground"
-        }`}
-        style={{ paddingLeft: `${level * 12 + 4}px` }}
-      >
-        {isFolder ? (
-          <button
-            type="button"
-            aria-label={`${expanded ? "Collapse" : "Expand"} ${displayName}`}
-            className="flex min-w-0 flex-1 items-center gap-1 text-left"
-            onClick={() => {
-              onSelectFolder(file.id);
-              onToggle(file.id);
-            }}
-          >
-            {expanded ? (
-              <ChevronDown className="size-3 shrink-0" />
-            ) : (
-              <ChevronRight className="size-3 shrink-0" />
-            )}
-            {expanded ? (
-              <FolderOpen className="size-3.5 shrink-0 text-amber-300" />
-            ) : (
-              <Folder className="size-3.5 shrink-0 text-amber-300" />
-            )}
-            <span className="truncate">{displayName}</span>
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-            onClick={() => onOpenFile(file)}
-          >
-            <span className="w-3 shrink-0" />
-            <FileCode2 className="size-3.5 shrink-0 text-sky-400" />
-            <span className="truncate">{displayName}</span>
-          </button>
-        )}
-        {!isRoot ? (
-          <span className="hidden shrink-0 items-center group-hover:flex">
-            <button
-              type="button"
-              aria-label={`Rename ${file.name}`}
-              className="rounded p-1 hover:bg-background"
-              onClick={() => onRename(file)}
-            >
-              <Pencil className="size-3" />
-            </button>
-            <button
-              type="button"
-              aria-label={`Delete ${file.name}`}
-              className="rounded p-1 text-destructive hover:bg-background"
-              onClick={() => onDelete(file)}
-            >
-              <Trash2 className="size-3" />
-            </button>
-          </span>
-        ) : null}
-      </div>
-      {isFolder && expanded
-        ? file.children.map((child) => (
-            <FileTreeRow
-              key={child.id}
-              file={child}
-              level={level + 1}
-              expandedFolders={expandedFolders}
-              selectedFolderId={selectedFolderId}
-              activeFileId={activeFileId}
-              onToggle={onToggle}
-              onSelectFolder={onSelectFolder}
-              onOpenFile={onOpenFile}
-              onRename={onRename}
-              onDelete={onDelete}
-            />
-          ))
-        : null}
     </>
   );
 }

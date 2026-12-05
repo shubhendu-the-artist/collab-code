@@ -2,14 +2,15 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { isIgnoredRuntimePath } from "@/lib/constants";
 import { connectToDatabase } from "@/lib/db";
-import {
-  deleteProjectEntryByPath,
-  normalizeVirtualPath,
-  upsertProjectFileByPath,
-} from "@/lib/project-fs";
+import { computeDependenciesHash } from "@/lib/deps-hash";
+import { batchSyncProjectFiles } from "@/lib/project-fs";
+import { enqueueBackgroundJob } from "@/lib/queue";
 import { canManageFiles } from "@/lib/rbac";
+import { publishProjectEvent } from "@/lib/redis";
 import { recordActivity, resolveProjectAccess } from "@/lib/server-context";
 import { requireApiUser } from "@/lib/session";
+import { ProjectFileModel } from "@/models/project-file.model";
+import { ProjectModel } from "@/models/project.model";
 
 const syncFilesSchema = z.object({
   upserts: z
@@ -19,9 +20,9 @@ const syncFilesSchema = z.object({
         content: z.string().max(1_000_000),
       })
     )
-    .max(100)
+    .max(200)
     .default([]),
-  deletes: z.array(z.string().min(1).max(1024)).max(100).default([]),
+  deletes: z.array(z.string().min(1).max(1024)).max(200).default([]),
   source: z.enum(["webcontainer", "editor", "ai-agent"]).default("webcontainer"),
 });
 
@@ -70,47 +71,45 @@ export async function POST(
   try {
     await connectToDatabase();
 
-    const changedFiles: Array<{
-      id: string;
-      path: string;
-      action: "created" | "updated";
-      isDependencyManifest: boolean;
-    }> = [];
-    const deletedPaths: string[] = [];
+    const filteredUpserts = parsed.data.upserts.filter(
+      (item) => !isIgnoredRuntimePath(item.path) && !isCredentialPath(item.path)
+    );
+    const filteredDeletes = parsed.data.deletes.filter(
+      (rawPath) =>
+        !isIgnoredRuntimePath(rawPath) && !isCredentialPath(rawPath)
+    );
 
-    for (const item of parsed.data.upserts) {
-      if (isIgnoredRuntimePath(item.path) || isCredentialPath(item.path)) {
-        continue;
-      }
-      const normalized = normalizeVirtualPath(item.path);
-      const { file, action } = await upsertProjectFileByPath({
+    const { changedFiles, skippedUnchanged, deletedPaths } =
+      await batchSyncProjectFiles({
         projectId: access.project._id,
-        path: normalized,
-        content: item.content,
+        projectName: access.project.name,
+        rootFolderId: access.project.rootFolderId,
+        upserts: filteredUpserts,
+        deletes: filteredDeletes,
       });
-
-      const baseName = normalized.split("/").pop() ?? "";
-      changedFiles.push({
-        id: file._id.toString(),
-        path: normalized,
-        action,
-        isDependencyManifest:
-          baseName === "package.json" || baseName === "package-lock.json",
-      });
-    }
-
-    for (const rawPath of parsed.data.deletes) {
-      if (isIgnoredRuntimePath(rawPath) || isCredentialPath(rawPath)) {
-        continue;
-      }
-      const result = await deleteProjectEntryByPath(
-        access.project._id,
-        rawPath
-      );
-      deletedPaths.push(...result.deletedPaths);
-    }
 
     if (changedFiles.some((item) => item.isDependencyManifest)) {
+      const manifests = await ProjectFileModel.find({
+        projectId: access.project._id,
+        path: { $in: ["/package.json", "/package-lock.json"] },
+        type: "file",
+        isDeleted: false,
+      })
+        .select("path content")
+        .lean<Array<{ path: string; content?: string }>>();
+
+      const pkg = manifests.find((m) => m.path === "/package.json")?.content;
+      const lock = manifests.find(
+        (m) => m.path === "/package-lock.json"
+      )?.content;
+      const depsHash = computeDependenciesHash(pkg, lock);
+      if (depsHash) {
+        await ProjectModel.updateOne(
+          { _id: access.project._id },
+          { $set: { depsHash } }
+        );
+      }
+
       await recordActivity({
         workspaceId,
         projectId: access.project._id,
@@ -121,8 +120,27 @@ export async function POST(
       });
     }
 
+    if (changedFiles.length > 0 || deletedPaths.length > 0) {
+      void enqueueBackgroundJob(
+        { name: "ai.refresh-summary", data: { projectId } },
+        { jobId: `ai-summary-${projectId}`, delay: 1000 }
+      );
+      void publishProjectEvent(projectId, {
+        type: "files:changed",
+        payload: {
+          paths: changedFiles.map((c) => c.path),
+          deletedPaths,
+          updatedByUserId: user.id,
+          updatedByName: user.name,
+          source: parsed.data.source,
+          timestamp: new Date().toISOString(),
+        },
+      });
+    }
+
     return NextResponse.json({
       changedFiles,
+      skippedUnchanged,
       deletedPaths,
     });
   } catch (error) {

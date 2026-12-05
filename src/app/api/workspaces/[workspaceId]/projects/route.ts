@@ -4,7 +4,12 @@ import { z } from "zod";
 import { AiServiceError } from "@/lib/ai";
 import { generateProjectWithAi } from "@/lib/ai-project-generator";
 import { connectToDatabase } from "@/lib/db";
-import { ensureProjectStarterFiles } from "@/lib/project-starter-files";
+import { computeDependenciesHash } from "@/lib/deps-hash";
+import { decodeDateCursor, parsePaginationParams } from "@/lib/pagination";
+import {
+  buildStarterFilesWithLockfile,
+  ensureProjectStarterFiles,
+} from "@/lib/project-starter-files";
 import {
   getTemplateMetadata,
   type TemplateFileSpec,
@@ -59,7 +64,7 @@ interface LeanPopulatedProject {
 }
 
 export async function GET(
-  _request: Request,
+  request: Request,
   { params }: { params: Promise<{ workspaceId: string }> }
 ) {
   const { user, errorResponse } = await requireApiUser();
@@ -76,12 +81,28 @@ export async function GET(
     );
   }
 
+  const pagination = parsePaginationParams(request.url, 50, 100);
+  const cursorDate = decodeDateCursor(pagination.cursor);
+
   try {
     await connectToDatabase();
-    const projects = await ProjectModel.find({ workspaceId })
+    const filter: Record<string, unknown> = { workspaceId };
+    if (cursorDate) {
+      filter.updatedAt = { $lt: cursorDate };
+    }
+
+    const rows = await ProjectModel.find(filter)
       .populate("groupId", "name")
       .sort({ updatedAt: -1 })
+      .skip(cursorDate ? 0 : pagination.offset)
+      .limit(pagination.limit + 1)
       .lean<LeanPopulatedProject[]>();
+
+    const hasMore = rows.length > pagination.limit;
+    const projects = hasMore ? rows.slice(0, pagination.limit) : rows;
+    const nextCursor = hasMore
+      ? projects[projects.length - 1]?.updatedAt.toISOString() ?? null
+      : null;
 
     const formattedProjects = projects.map((project) => {
       const populatedGroup =
@@ -111,7 +132,14 @@ export async function GET(
       };
     });
 
-    return NextResponse.json({ projects: formattedProjects });
+    return NextResponse.json({
+      projects: formattedProjects,
+      pagination: {
+        limit: pagination.limit,
+        hasMore,
+        nextCursor,
+      },
+    });
   } catch {
     return NextResponse.json(
       { error: "Failed to fetch projects" },
@@ -229,11 +257,24 @@ export async function POST(
     const projectId = new mongoose.Types.ObjectId();
     let project;
     try {
+      const starterSpecs = isEmpty
+        ? []
+        : customFiles && customFiles.length > 0
+          ? customFiles
+          : buildStarterFilesWithLockfile(template, name, languageVariant);
+      const pkgSpec = starterSpecs.find((f) => f.path === "/package.json");
+      const lockSpec = starterSpecs.find(
+        (f) => f.path === "/package-lock.json"
+      );
+      const depsHash =
+        computeDependenciesHash(pkgSpec?.content, lockSpec?.content) ??
+        undefined;
+
       const rootFolder = await ensureProjectStarterFiles(projectId, name, {
         template,
         languageVariant,
         isEmpty,
-        customFiles,
+        customFiles: starterSpecs,
       });
 
       project = await ProjectModel.create({
@@ -249,6 +290,7 @@ export async function POST(
         isEmpty,
         aiGenerated,
         runtimeConfig,
+        depsHash,
         rootFolderId: rootFolder._id,
       });
     } catch (error) {

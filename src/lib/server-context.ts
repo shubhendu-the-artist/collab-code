@@ -2,12 +2,17 @@ import { createHash } from "node:crypto";
 import mongoose from "mongoose";
 import { NextResponse } from "next/server";
 import { connectToDatabase } from "@/lib/db";
+import { getServiceLogger } from "@/lib/logger";
+import { enqueueBackgroundJob } from "@/lib/queue";
 import { getEffectiveRole } from "@/lib/rbac";
+import { cacheGetJson, cacheSetJson } from "@/lib/redis";
 import { ActivityModel, type IActivity } from "@/models/activity.model";
 import { MembershipModel } from "@/models/membership.model";
 import { ProjectModel, type IProject } from "@/models/project.model";
 import { WorkspaceModel, type IWorkspace } from "@/models/workspace.model";
 import type { WorkspaceRole } from "@/types/domain";
+
+const log = getServiceLogger("server-context");
 
 export type LeanWorkspace = {
   _id: mongoose.Types.ObjectId;
@@ -145,6 +150,42 @@ export async function resolveProjectAccess(
     };
   }
 
+  const cacheKey = `access:project:${workspaceId}:${projectId}:${userId}`;
+  const cachedAccess = await cacheGetJson<{
+    workspace: LeanWorkspace;
+    project: LeanProject;
+    role: WorkspaceRole;
+  }>(cacheKey);
+  if (cachedAccess) {
+    return {
+      workspace: {
+        ...cachedAccess.workspace,
+        _id: new mongoose.Types.ObjectId(cachedAccess.workspace._id),
+        ownerId: new mongoose.Types.ObjectId(cachedAccess.workspace.ownerId),
+        memberIds: (cachedAccess.workspace.memberIds ?? []).map(
+          (id) => new mongoose.Types.ObjectId(id)
+        ),
+        createdAt: new Date(cachedAccess.workspace.createdAt),
+        updatedAt: new Date(cachedAccess.workspace.updatedAt),
+      },
+      project: {
+        ...cachedAccess.project,
+        _id: new mongoose.Types.ObjectId(cachedAccess.project._id),
+        workspaceId: new mongoose.Types.ObjectId(cachedAccess.project.workspaceId),
+        groupId: cachedAccess.project.groupId
+          ? new mongoose.Types.ObjectId(cachedAccess.project.groupId)
+          : undefined,
+        rootFolderId: cachedAccess.project.rootFolderId
+          ? new mongoose.Types.ObjectId(cachedAccess.project.rootFolderId)
+          : undefined,
+        createdAt: new Date(cachedAccess.project.createdAt),
+        updatedAt: new Date(cachedAccess.project.updatedAt),
+      },
+      role: cachedAccess.role,
+      errorResponse: null,
+    };
+  }
+
   await connectToDatabase();
   const [workspace, project] = await Promise.all([
     WorkspaceModel.findById(workspaceId).lean<LeanWorkspace | null>(),
@@ -206,6 +247,12 @@ export async function resolveProjectAccess(
     ? getEffectiveRole(workspaceMembership.role, groupMembership?.role)
     : groupMembership!.role;
 
+  void cacheSetJson(
+    cacheKey,
+    { workspace, project, role: effectiveRole },
+    10
+  );
+
   return {
     workspace,
     project,
@@ -225,8 +272,23 @@ export async function recordActivity(input: {
   metadata?: Record<string, unknown>;
 }): Promise<void> {
   try {
-    await ActivityModel.create(input);
+    const queued = await enqueueBackgroundJob({
+      name: "activity.record",
+      data: {
+        workspaceId: input.workspaceId.toString(),
+        projectId: input.projectId?.toString(),
+        actorId: input.actorId.toString(),
+        action: input.action,
+        targetType: input.targetType,
+        targetId: input.targetId,
+        summary: input.summary,
+        metadata: input.metadata,
+      },
+    });
+    if (!queued) {
+      await ActivityModel.create(input);
+    }
   } catch (error) {
-    console.error("Failed to record workspace activity:", error);
+    log.warn({ err: error }, "Failed to record workspace activity");
   }
 }

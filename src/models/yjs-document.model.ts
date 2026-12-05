@@ -17,7 +17,6 @@ const yjsDocumentSchema = new Schema<IYjsDocument>(
       type: Schema.Types.ObjectId,
       ref: "Project",
       required: true,
-      index: true,
     },
     fileId: {
       type: Schema.Types.ObjectId,
@@ -30,7 +29,6 @@ const yjsDocumentSchema = new Schema<IYjsDocument>(
       required: true,
       unique: true,
       trim: true,
-      index: true,
     },
     state: {
       type: Buffer,
