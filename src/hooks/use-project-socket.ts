@@ -52,9 +52,21 @@ export function useProjectSocket({
         if (cancelled) return;
         const connectStart = performance.now();
         socket = io(info.socketUrl, {
-          auth: { token: info.token },
+          auth: (callback) => {
+            void getCachedCollabToken(workspaceId, projectId)
+              .then((tokenInfo) => callback({ token: tokenInfo.token }))
+              .catch((error: unknown) => {
+                if (!cancelled) {
+                  console.error(
+                    "Failed to refresh the collaboration token",
+                    error
+                  );
+                  setConnected(false);
+                }
+                callback({ token: "" });
+              });
+          },
           transports: ["websocket", "polling"],
-          reconnectionAttempts: 5,
           reconnectionDelay: 1000,
         });
         socketRef.current = socket;
@@ -77,8 +89,11 @@ export function useProjectSocket({
           onFilesRef.current?.(evt);
         });
       })
-      .catch(() => {
-        if (!cancelled) setConnected(false);
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          console.error("Failed to connect to project collaboration", error);
+          setConnected(false);
+        }
       });
 
     return () => {
@@ -88,6 +103,42 @@ export function useProjectSocket({
       setConnected(false);
     };
   }, [enabled, workspaceId, projectId]);
+
+  React.useEffect(() => {
+    if (!enabled || !workspaceId || !projectId || connected) return;
+
+    let cancelled = false;
+    const pollMessages = async () => {
+      try {
+        const response = await fetch(
+          `/api/workspaces/${encodeURIComponent(workspaceId)}/projects/${encodeURIComponent(projectId)}/messages?limit=50`
+        );
+        if (!response.ok) {
+          throw new Error(`Chat refresh failed with status ${response.status}`);
+        }
+        const body = (await response.json()) as {
+          messages?: ChatMessageItem[];
+        };
+        if (!cancelled) {
+          for (const message of body.messages ?? []) {
+            onChatRef.current?.(message);
+          }
+        }
+      } catch (error) {
+        if (!cancelled) {
+          console.error("Failed to refresh team chat messages", error);
+        }
+      }
+    };
+
+    const intervalId = window.setInterval(() => {
+      void pollMessages();
+    }, 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+    };
+  }, [connected, enabled, projectId, workspaceId]);
 
   const sendChatMessage = React.useCallback(
     async (content: string): Promise<boolean> => {

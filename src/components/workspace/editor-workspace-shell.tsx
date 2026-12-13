@@ -131,8 +131,18 @@ export function EditorWorkspaceShell({
     )
       .then((res) => (res.ok ? res.json() : null))
       .then((body: { messages?: ChatMessageItem[] } | null) => {
-        if (!cancelled && body?.messages) {
-          setChatMessages(body.messages);
+        const messages = body?.messages;
+        if (!cancelled && messages) {
+          setChatMessages((current) => {
+            const existingIds = new Set(current.map((m) => m.id));
+            const merged = [
+              ...current,
+              ...messages.filter((m) => !existingIds.has(m.id)),
+            ];
+            return merged.sort(
+              (a, b) => a.createdAt.localeCompare(b.createdAt)
+            );
+          });
         }
       })
       .catch(() => { });

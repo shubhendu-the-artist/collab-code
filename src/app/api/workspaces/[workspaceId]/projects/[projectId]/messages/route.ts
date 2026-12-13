@@ -4,6 +4,7 @@ import { z } from "zod";
 import { connectToDatabase } from "@/lib/db";
 import { decodeDateCursor, parsePaginationParams } from "@/lib/pagination";
 import { canReadProject } from "@/lib/rbac";
+import { publishProjectEvent } from "@/lib/redis";
 import { resolveProjectAccess } from "@/lib/server-context";
 import { requireApiUser } from "@/lib/session";
 import { MessageModel } from "@/models/message.model";
@@ -151,23 +152,27 @@ export async function POST(
       codeSnippet: parsed.data.codeSnippet,
     });
 
-    return NextResponse.json(
-      {
-        message: {
-          id: created._id.toString(),
-          projectId: created.projectId.toString(),
-          sender: {
-            id: user.id,
-            name: user.name,
-            avatarColor: user.avatarColor,
-          },
-          content: created.content,
-          codeSnippet: created.codeSnippet,
-          reactions: [],
-          createdAt: created.createdAt.toISOString(),
-          updatedAt: created.updatedAt.toISOString(),
-        },
+    const message = {
+      id: created._id.toString(),
+      projectId: created.projectId.toString(),
+      sender: {
+        id: user.id,
+        name: user.name,
+        avatarColor: user.avatarColor,
       },
+      content: created.content,
+      codeSnippet: created.codeSnippet,
+      reactions: [],
+      createdAt: created.createdAt.toISOString(),
+      updatedAt: created.updatedAt.toISOString(),
+    };
+    void publishProjectEvent(message.projectId, {
+      type: "chat:message",
+      payload: message,
+    });
+
+    return NextResponse.json(
+      { message },
       { status: 201 }
     );
   } catch {
