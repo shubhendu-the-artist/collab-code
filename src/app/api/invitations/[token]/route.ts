@@ -1,110 +1,70 @@
 import { NextResponse } from "next/server";
 import mongoose from "mongoose";
 import { connectToDatabase } from "@/lib/db";
+import { cacheDelete } from "@/lib/redis";
 import { requireApiUser } from "@/lib/session";
 import { InvitationModel } from "@/models/invitation.model";
 import { MembershipModel } from "@/models/membership.model";
-import { WorkspaceModel } from "@/models/workspace.model";
-import type { WorkspaceRole } from "@/types/domain";
-
-interface PopulatedInvitation {
-  _id: string;
-  workspaceId: { _id: string; name: string; slug: string } | null;
-  groupId: { _id: string; name: string } | null;
-  projectId: { _id: string; name: string; slug: string } | null;
-  invitedBy: { _id: string; name: string; email: string } | null;
-  scope: string;
-  email: string;
-  role: string;
-  expiresAt: Date;
-  acceptedAt?: Date;
-  isRevoked: boolean;
-}
+import { ProjectModel } from "@/models/project.model";
+import type { ProjectRole } from "@/types/domain";
 
 interface InvitationRecord {
   _id: mongoose.Types.ObjectId;
-  workspaceId: mongoose.Types.ObjectId;
+  projectIds: mongoose.Types.ObjectId[];
   email: string;
-  role: WorkspaceRole;
-  scope: string;
+  role: ProjectRole;
   expiresAt: Date;
   acceptedAt?: Date;
   isRevoked: boolean;
 }
 
+function invitationError(
+  invitation: Pick<InvitationRecord, "isRevoked" | "expiresAt" | "acceptedAt">
+) {
+  if (!invitation) return NextResponse.json({ error: "Invitation not found" }, { status: 404 });
+  if (invitation.isRevoked) return NextResponse.json({ error: "Invitation has been revoked" }, { status: 410 });
+  if (invitation.expiresAt < new Date()) return NextResponse.json({ error: "Invitation has expired" }, { status: 410 });
+  if (invitation.acceptedAt) return NextResponse.json({ error: "Invitation has already been accepted" }, { status: 410 });
+  return null;
+}
+
 export async function GET(
-  request: Request,
+  _request: Request,
   { params }: { params: Promise<{ token: string }> }
 ) {
   const { token } = await params;
-
   try {
     await connectToDatabase();
-
     const invitation = await InvitationModel.findOne({ token })
-      .populate("workspaceId", "name slug")
-      .populate("groupId", "name")
-      .populate("projectId", "name slug")
+      .populate("projectIds", "name slug")
       .populate("invitedBy", "name email")
-      .lean<PopulatedInvitation>();
-
+      .lean<{
+        _id: mongoose.Types.ObjectId;
+        projectIds: Array<{ _id: mongoose.Types.ObjectId; name: string; slug: string }>;
+        email: string;
+        role: ProjectRole;
+        expiresAt: Date;
+        acceptedAt?: Date;
+        isRevoked: boolean;
+        invitedBy?: { name: string; email: string } | null;
+      } | null>();
     if (!invitation) {
-      return NextResponse.json(
-        { error: "Invitation not found" },
-        { status: 404 }
-      );
+      return NextResponse.json({ error: "Invitation not found" }, { status: 404 });
     }
-
-    if (invitation.isRevoked) {
-      return NextResponse.json(
-        { error: "Invitation has been revoked" },
-        { status: 410 }
-      );
-    }
-
-    if (invitation.expiresAt < new Date()) {
-      return NextResponse.json(
-        { error: "Invitation has expired" },
-        { status: 410 }
-      );
-    }
-
-    if (invitation.acceptedAt) {
-      return NextResponse.json(
-        { error: "Invitation has already been accepted" },
-        { status: 410 }
-      );
-    }
-
+    const error = invitationError(invitation);
+    if (error) return error;
     return NextResponse.json({
       invitation: {
         id: invitation._id.toString(),
-        workspace: invitation.workspaceId
-          ? {
-              id: invitation.workspaceId._id.toString(),
-              name: invitation.workspaceId.name,
-              slug: invitation.workspaceId.slug,
-            }
-          : null,
-        group: invitation.groupId
-          ? {
-              id: invitation.groupId._id.toString(),
-              name: invitation.groupId.name,
-            }
-          : null,
-        project: invitation.projectId
-          ? {
-              id: invitation.projectId._id.toString(),
-              name: invitation.projectId.name,
-              slug: invitation.projectId.slug,
-            }
-          : null,
-        scope: invitation.scope,
+        projects: invitation.projectIds.map((project) => ({
+          id: project._id.toString(),
+          name: project.name,
+          slug: project.slug,
+        })),
         email: invitation.email,
         role: invitation.role,
         invitedBy: invitation.invitedBy
           ? {
-              id: invitation.invitedBy._id.toString(),
               name: invitation.invitedBy.name,
               email: invitation.invitedBy.email,
             }
@@ -113,83 +73,57 @@ export async function GET(
       },
     });
   } catch (error) {
-    return NextResponse.json(
-      { error: "Failed to validate invitation" },
-      { status: 500 }
-    );
+    console.error("Failed to validate project invitation:", error);
+    return NextResponse.json({ error: "Failed to validate invitation" }, { status: 500 });
   }
 }
 
 export async function POST(
-  request: Request,
+  _request: Request,
   { params }: { params: Promise<{ token: string }> }
 ) {
   const { user, errorResponse } = await requireApiUser();
   if (errorResponse) return errorResponse;
-
   const { token } = await params;
+  const createdMemberships: mongoose.Types.ObjectId[] = [];
 
   try {
     await connectToDatabase();
-
-    const invitation = await InvitationModel.findOne({ token }).lean<InvitationRecord>();
-
+    const invitation = await InvitationModel.findOne({ token }).lean<InvitationRecord | null>();
     if (!invitation) {
-      return NextResponse.json(
-        { error: "Invitation not found" },
-        { status: 404 }
-      );
+      return NextResponse.json({ error: "Invitation not found" }, { status: 404 });
     }
-
-    if (invitation.isRevoked) {
-      return NextResponse.json(
-        { error: "Invitation has been revoked" },
-        { status: 410 }
-      );
-    }
-
-    if (invitation.expiresAt < new Date()) {
-      return NextResponse.json(
-        { error: "Invitation has expired" },
-        { status: 410 }
-      );
-    }
-
-    if (invitation.acceptedAt) {
-      return NextResponse.json(
-        { error: "Invitation has already been accepted" },
-        { status: 410 }
-      );
-    }
-
+    const error = invitationError(invitation);
+    if (error) return error;
     if (invitation.email !== user.email.toLowerCase()) {
-      return NextResponse.json(
-        { error: "This invitation is for a different email address" },
-        { status: 403 }
-      );
+      return NextResponse.json({ error: "This invitation is for a different email address" }, { status: 403 });
     }
 
-    if (invitation.scope !== "workspace" || invitation.role === "owner") {
-      return NextResponse.json(
-        { error: "This invitation has an unsupported role or scope" },
-        { status: 400 }
-      );
+    const projects = await ProjectModel.find({ _id: { $in: invitation.projectIds } })
+      .select("_id ownerId")
+      .lean<Array<{ _id: mongoose.Types.ObjectId; ownerId: mongoose.Types.ObjectId }>>();
+    const eligibleProjects = projects.filter(
+      (project) => project.ownerId.toString() !== user.id
+    );
+    if (eligibleProjects.length === 0) {
+      return NextResponse.json({ error: "Invitation projects are no longer available" }, { status: 404 });
     }
-
-    const existingMembership = await MembershipModel.findOne({
+    const existingMemberships = await MembershipModel.find({
       userId: user.id,
-      workspaceId: invitation.workspaceId,
-    }).lean();
-
-    if (existingMembership) {
-      return NextResponse.json(
-        { error: "You are already a member of this workspace" },
-        { status: 409 }
-      );
+      projectId: { $in: eligibleProjects.map((project) => project._id) },
+    })
+      .select("projectId")
+      .lean<Array<{ projectId: mongoose.Types.ObjectId }>>();
+    const existingIds = new Set(existingMemberships.map((member) => member.projectId.toString()));
+    const newProjects = eligibleProjects.filter(
+      (project) => !existingIds.has(project._id.toString())
+    );
+    if (newProjects.length === 0) {
+      return NextResponse.json({ error: "You are already a member of these projects" }, { status: 409 });
     }
 
     const acceptedAt = new Date();
-    const claimedInvitation = await InvitationModel.findOneAndUpdate(
+    const claimed = await InvitationModel.findOneAndUpdate(
       {
         _id: invitation._id,
         isRevoked: false,
@@ -199,58 +133,36 @@ export async function POST(
       { $set: { acceptedBy: user.id, acceptedAt } },
       { returnDocument: "after" }
     ).lean();
-    if (!claimedInvitation) {
-      return NextResponse.json(
-        { error: "Invitation is no longer available" },
-        { status: 410 }
-      );
+    if (!claimed) {
+      return NextResponse.json({ error: "Invitation is no longer available" }, { status: 410 });
     }
 
-    let membershipId: mongoose.Types.ObjectId | undefined;
-    try {
+    for (const project of newProjects) {
       const membership = await MembershipModel.create({
         userId: user.id,
-        workspaceId: invitation.workspaceId,
+        projectId: project._id,
         role: invitation.role,
       });
-      membershipId = membership._id;
-
-      const workspace = await WorkspaceModel.findByIdAndUpdate(
-        invitation.workspaceId,
-        { $addToSet: { memberIds: new mongoose.Types.ObjectId(user.id) } },
-        { returnDocument: "after" }
-      );
-      if (!workspace) {
-        throw new Error("Invitation workspace no longer exists");
-      }
-
-      return NextResponse.json({
-        membership: {
-          id: membership._id.toString(),
-          userId: membership.userId.toString(),
-          workspaceId: membership.workspaceId.toString(),
-          groupId: membership.groupId?.toString(),
-          role: membership.role,
-          joinedAt: membership.joinedAt.toISOString(),
-        },
-      });
-    } catch (error) {
-      if (membershipId) {
-        await MembershipModel.findByIdAndDelete(membershipId);
-        await WorkspaceModel.findByIdAndUpdate(invitation.workspaceId, {
-          $pull: { memberIds: new mongoose.Types.ObjectId(user.id) },
-        });
-      }
-      await InvitationModel.findOneAndUpdate(
-        { _id: invitation._id, acceptedBy: user.id, acceptedAt },
-        { $unset: { acceptedBy: 1, acceptedAt: 1 } }
-      );
-      throw error;
+      createdMemberships.push(membership._id);
+      await cacheDelete(`access:project:${project._id.toString()}:${user.id}`);
     }
+
+    return NextResponse.json({
+      memberships: newProjects.map((project) => ({
+        projectId: project._id.toString(),
+        userId: user.id,
+        role: invitation.role,
+      })),
+    });
   } catch (error) {
-    return NextResponse.json(
-      { error: "Failed to accept invitation" },
-      { status: 500 }
+    if (createdMemberships.length > 0) {
+      await MembershipModel.deleteMany({ _id: { $in: createdMemberships } });
+    }
+    await InvitationModel.updateOne(
+      { token, acceptedBy: user.id },
+      { $unset: { acceptedBy: 1, acceptedAt: 1 } }
     );
+    console.error("Failed to accept project invitation:", error);
+    return NextResponse.json({ error: "Failed to accept invitation" }, { status: 500 });
   }
 }

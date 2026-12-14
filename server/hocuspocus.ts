@@ -1,4 +1,4 @@
-import "dotenv/config";
+import { loadEnvConfig } from "@next/env";
 import { createHash } from "node:crypto";
 import { Server } from "@hocuspocus/server";
 import * as Y from "yjs";
@@ -10,8 +10,11 @@ import { getServiceLogger } from "../src/lib/logger";
 import { enqueueBackgroundJob } from "../src/lib/queue";
 import { canManageFiles } from "../src/lib/rbac";
 import { createRedisConnection, getRedisKey } from "../src/lib/redis";
+import { resolveProjectRole } from "../src/lib/server-context";
 import { ProjectFileModel } from "../src/models/project-file.model";
 import { YjsDocumentModel } from "../src/models/yjs-document.model";
+
+loadEnvConfig(process.cwd());
 
 const log = getServiceLogger("hocuspocus");
 
@@ -58,15 +61,30 @@ const server = new Server<CollabConnectionContext>({
       throw new Error("Document access denied");
     }
 
-    if (!canManageFiles(payload.role)) {
+    const role = await resolveProjectRole(payload.projectId, payload.userId);
+    if (!role) {
+      throw new Error("Project access denied");
+    }
+
+    if (!canManageFiles(role)) {
       data.connectionConfig.readOnly = true;
     }
 
     return {
-      user: payload,
+      user: { ...payload, role },
       projectId: parsedDoc.projectId,
       fileId: parsedDoc.fileId,
     };
+  },
+
+  async beforeHandleMessage(data) {
+    const role = await resolveProjectRole(
+      data.context.projectId,
+      data.context.user.userId
+    );
+    if (!role || role !== data.context.user.role) {
+      throw new Error("Project access changed; reconnect to apply permissions");
+    }
   },
 
   async onLoadDocument(data) {

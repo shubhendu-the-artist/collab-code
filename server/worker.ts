@@ -1,4 +1,4 @@
-import "dotenv/config";
+import { loadEnvConfig } from "@next/env";
 import { Worker } from "bullmq";
 import mongoose from "mongoose";
 import { buildAndCacheProjectSummary } from "../src/lib/ai-context";
@@ -13,6 +13,8 @@ import {
 import { ActivityModel } from "../src/models/activity.model";
 import { ProjectFileModel } from "../src/models/project-file.model";
 import { YjsDocumentModel } from "../src/models/yjs-document.model";
+
+loadEnvConfig(process.cwd());
 
 const log = getServiceLogger("worker");
 

@@ -82,13 +82,13 @@ function buildFileTree(
 
 export async function GET(
   request: Request,
-  { params }: { params: Promise<{ workspaceId: string; projectId: string }> }
+  { params }: { params: Promise<{ projectId: string }> }
 ) {
   const { user, errorResponse } = await requireApiUser();
   if (errorResponse) return errorResponse;
 
-  const { workspaceId, projectId } = await params;
-  const access = await resolveProjectAccess(workspaceId, projectId, user.id);
+  const { projectId } = await params;
+  const access = await resolveProjectAccess(projectId, user.id);
   if (access.errorResponse) return access.errorResponse;
 
   if (!canReadFiles(access.role)) {
@@ -213,13 +213,13 @@ export async function GET(
 
 export async function POST(
   request: Request,
-  { params }: { params: Promise<{ workspaceId: string; projectId: string }> }
+  { params }: { params: Promise<{ projectId: string }> }
 ) {
   const { user, errorResponse } = await requireApiUser();
   if (errorResponse) return errorResponse;
 
-  const { workspaceId, projectId } = await params;
-  const access = await resolveProjectAccess(workspaceId, projectId, user.id);
+  const { projectId } = await params;
+  const access = await resolveProjectAccess(projectId, user.id);
   if (access.errorResponse) return access.errorResponse;
 
   if (!canManageFiles(access.role)) {
@@ -365,7 +365,6 @@ export async function POST(
     });
 
     await recordActivity({
-      workspaceId,
       projectId: access.project._id,
       actorId: user.id,
       action: parsed.data.type === "folder" ? "folder.created" : "file.created",

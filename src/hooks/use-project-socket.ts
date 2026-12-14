@@ -15,7 +15,6 @@ export interface RemoteFileChangeEvent {
 }
 
 export interface UseProjectSocketOptions {
-  workspaceId?: string;
   projectId?: string;
   enabled?: boolean;
   onChatMessage?: (message: ChatMessageItem) => void;
@@ -23,7 +22,6 @@ export interface UseProjectSocketOptions {
 }
 
 export function useProjectSocket({
-  workspaceId,
   projectId,
   enabled = true,
   onChatMessage,
@@ -40,20 +38,20 @@ export function useProjectSocket({
   }, [onChatMessage, onFilesChanged]);
 
   React.useEffect(() => {
-    if (!enabled || !workspaceId || !projectId) {
+    if (!enabled || !projectId) {
       return;
     }
 
     let cancelled = false;
     let socket: Socket | null = null;
 
-    void getCachedCollabToken(workspaceId, projectId)
+    void getCachedCollabToken(projectId)
       .then((info) => {
         if (cancelled) return;
         const connectStart = performance.now();
         socket = io(info.socketUrl, {
           auth: (callback) => {
-            void getCachedCollabToken(workspaceId, projectId)
+            void getCachedCollabToken(projectId)
               .then((tokenInfo) => callback({ token: tokenInfo.token }))
               .catch((error: unknown) => {
                 if (!cancelled) {
@@ -102,16 +100,16 @@ export function useProjectSocket({
       socketRef.current = null;
       setConnected(false);
     };
-  }, [enabled, workspaceId, projectId]);
+  }, [enabled, projectId]);
 
   React.useEffect(() => {
-    if (!enabled || !workspaceId || !projectId || connected) return;
+    if (!enabled || !projectId || connected) return;
 
     let cancelled = false;
     const pollMessages = async () => {
       try {
         const response = await fetch(
-          `/api/workspaces/${encodeURIComponent(workspaceId)}/projects/${encodeURIComponent(projectId)}/messages?limit=50`
+          `/api/projects/${encodeURIComponent(projectId)}/messages?limit=50`
         );
         if (!response.ok) {
           throw new Error(`Chat refresh failed with status ${response.status}`);
@@ -138,7 +136,7 @@ export function useProjectSocket({
       cancelled = true;
       window.clearInterval(intervalId);
     };
-  }, [connected, enabled, projectId, workspaceId]);
+  }, [connected, enabled, projectId]);
 
   const sendChatMessage = React.useCallback(
     async (content: string): Promise<boolean> => {
@@ -155,9 +153,9 @@ export function useProjectSocket({
         });
       }
       // Graceful HTTP fallback when Socket.IO service isn't running
-      if (!workspaceId || !projectId) return false;
+      if (!projectId) return false;
       const res = await fetch(
-        `/api/workspaces/${encodeURIComponent(workspaceId)}/projects/${encodeURIComponent(projectId)}/messages`,
+        `/api/projects/${encodeURIComponent(projectId)}/messages`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -171,7 +169,7 @@ export function useProjectSocket({
       }
       return true;
     },
-    [projectId, workspaceId]
+    [projectId]
   );
 
   const emitFilesChanged = React.useCallback(
@@ -185,7 +183,7 @@ export function useProjectSocket({
     []
   );
 
-  const active = Boolean(enabled && workspaceId && projectId);
+  const active = Boolean(enabled && projectId);
 
   return {
     connected: active ? connected : false,

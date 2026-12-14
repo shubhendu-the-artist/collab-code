@@ -1,7 +1,7 @@
 # DevSync
 
-DevSync is a Next.js collaborative project workspace. It uses MongoDB for
-accounts, workspaces, project metadata, and source files; Monaco for editing;
+DevSync is a Next.js collaborative project editor. It uses MongoDB for
+accounts, project ownership, project metadata, and source files; Monaco for editing;
 Yjs/Hocuspocus for per-file collaboration; and WebContainers for browser-local
 Node.js execution and previews.
 
@@ -57,7 +57,22 @@ precedence when both forms are set. The default model is
 `nvidia/nemotron-3-ultra-550b-a55b`. NVIDIA credentials are read only by the
 server-side AI service.
 
-## Project workspace
+For an existing DevSync database, back it up and run `npm run migrate:projects`
+with `MONGODB_URI` configured before deploying this version. The migration is
+idempotent: it assigns each existing project to its former workspace owner,
+copies workspace/group memberships to the applicable projects, converts
+pending invitations, removes active workspace/group records, and archives
+workspace metadata, legacy memberships, and workspace-only activity in
+`workspaceMigrationArchive`.
+Existing accounts receive a unique username if they do not have one.
+
+## Projects
+
+Projects are directly owned by user accounts. Each project has independent
+members, files, chat, AI context, and browser runtime. Owners and Admins can
+invite collaborators by email or username with the Admin, Editor, or Viewer
+role; only the project owner can assign Admin. Project APIs, AI tools, and
+realtime services enforce project membership.
 
 The project dialog can create empty projects or executable starters:
 

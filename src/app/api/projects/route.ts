@@ -14,10 +14,9 @@ import {
   getTemplateMetadata,
   type TemplateFileSpec,
 } from "@/lib/project-templates";
-import { canCreateProject, canReadProject } from "@/lib/rbac";
-import { recordActivity, resolveWorkspaceAccess } from "@/lib/server-context";
+import { recordActivity } from "@/lib/server-context";
 import { requireApiUser } from "@/lib/session";
-import { GroupModel } from "@/models/group.model";
+import { MembershipModel } from "@/models/membership.model";
 import { ProjectFileModel } from "@/models/project-file.model";
 import { ProjectModel } from "@/models/project.model";
 import {
@@ -35,11 +34,48 @@ function toSlug(value: string): string {
     .slice(0, 50);
 }
 
+async function findAvailableSlug(
+  ownerId: mongoose.Types.ObjectId,
+  baseSlug: string,
+  globallyUnique = false
+): Promise<string> {
+  let slug = baseSlug;
+  let suffix = 2;
+  while (
+    await ProjectModel.exists(globallyUnique ? { slug } : { ownerId, slug })
+  ) {
+    const tail = `-${suffix++}`;
+    slug = `${baseSlug.slice(0, 50 - tail.length)}${tail}`;
+  }
+  return slug;
+}
+
+function isDuplicateKeyError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    error.code === 11000
+  );
+}
+
+function isDuplicateSlugError(error: unknown): boolean {
+  if (!isDuplicateKeyError(error) || typeof error !== "object" || error === null) {
+    return false;
+  }
+  if (!("keyPattern" in error)) return false;
+  const keyPattern = error.keyPattern;
+  return (
+    typeof keyPattern === "object" &&
+    keyPattern !== null &&
+    "slug" in keyPattern
+  );
+}
+
 const createProjectSchema = z.object({
   name: z.string().trim().min(2).max(80),
   slug: z.string().min(2).max(50).regex(/^[a-z0-9-]+$/).optional(),
   description: z.string().max(500).optional(),
-  groupId: z.string().optional(),
   template: z.enum(PROJECT_TEMPLATE_IDS).default("static-html"),
   languageVariant: z.enum(["js", "ts"]).optional(),
   isEmpty: z.boolean().default(false),
@@ -48,8 +84,7 @@ const createProjectSchema = z.object({
 
 interface LeanPopulatedProject {
   _id: mongoose.Types.ObjectId;
-  workspaceId: mongoose.Types.ObjectId;
-  groupId?: { _id: mongoose.Types.ObjectId; name: string } | mongoose.Types.ObjectId | null;
+  ownerId: mongoose.Types.ObjectId;
   name: string;
   slug: string;
   description?: string;
@@ -63,36 +98,35 @@ interface LeanPopulatedProject {
   updatedAt: Date;
 }
 
-export async function GET(
-  request: Request,
-  { params }: { params: Promise<{ workspaceId: string }> }
-) {
+export async function GET(request: Request) {
   const { user, errorResponse } = await requireApiUser();
   if (errorResponse) return errorResponse;
-
-  const { workspaceId } = await params;
-  const access = await resolveWorkspaceAccess(workspaceId, user.id);
-  if (access.errorResponse) return access.errorResponse;
-
-  if (!canReadProject(access.role)) {
-    return NextResponse.json(
-      { error: "Insufficient permissions to view projects" },
-      { status: 403 }
-    );
-  }
 
   const pagination = parsePaginationParams(request.url, 50, 100);
   const cursorDate = decodeDateCursor(pagination.cursor);
 
   try {
     await connectToDatabase();
-    const filter: Record<string, unknown> = { workspaceId };
+    const memberships = await MembershipModel.find({ userId: user.id })
+      .select("projectId role")
+      .lean<{ projectId: mongoose.Types.ObjectId; role: string }[]>();
+    const rolesByProject = new Map(
+      memberships.map((membership) => [
+        membership.projectId.toString(),
+        membership.role,
+      ])
+    );
+    const filter: Record<string, unknown> = {
+      $or: [
+        { ownerId: user.id },
+        { _id: { $in: memberships.map((membership) => membership.projectId) } },
+      ],
+    };
     if (cursorDate) {
       filter.updatedAt = { $lt: cursorDate };
     }
 
     const rows = await ProjectModel.find(filter)
-      .populate("groupId", "name")
       .sort({ updatedAt: -1 })
       .skip(cursorDate ? 0 : pagination.offset)
       .limit(pagination.limit + 1)
@@ -104,20 +138,12 @@ export async function GET(
       ? projects[projects.length - 1]?.updatedAt.toISOString() ?? null
       : null;
 
-    const formattedProjects = projects.map((project) => {
-      const populatedGroup =
-        project.groupId &&
-        typeof project.groupId === "object" &&
-        "name" in project.groupId
-          ? project.groupId
-          : null;
-      return {
+    const formattedProjects = projects.map((project) => ({
         id: project._id.toString(),
-        workspaceId: project.workspaceId.toString(),
-        groupId: populatedGroup
-          ? populatedGroup._id.toString()
-          : project.groupId?.toString(),
-        groupName: populatedGroup?.name,
+        role:
+          project.ownerId.toString() === user.id
+            ? "owner"
+            : rolesByProject.get(project._id.toString()) ?? "viewer",
         name: project.name,
         slug: project.slug,
         description: project.description,
@@ -129,8 +155,7 @@ export async function GET(
         runtimeConfig: project.runtimeConfig,
         settings: project.settings,
         updatedAt: project.updatedAt.toISOString(),
-      };
-    });
+      }));
 
     return NextResponse.json({
       projects: formattedProjects,
@@ -148,23 +173,9 @@ export async function GET(
   }
 }
 
-export async function POST(
-  request: Request,
-  { params }: { params: Promise<{ workspaceId: string }> }
-) {
+export async function POST(request: Request) {
   const { user, errorResponse } = await requireApiUser();
   if (errorResponse) return errorResponse;
-
-  const { workspaceId } = await params;
-  const access = await resolveWorkspaceAccess(workspaceId, user.id);
-  if (access.errorResponse) return access.errorResponse;
-
-  if (!canCreateProject(access.role)) {
-    return NextResponse.json(
-      { error: "Insufficient permissions to create projects" },
-      { status: 403 }
-    );
-  }
 
   let body: unknown;
   try {
@@ -184,7 +195,6 @@ export async function POST(
   const {
     name,
     description,
-    groupId: rawGroupId,
     template,
     isEmpty,
     aiPrompt,
@@ -194,43 +204,21 @@ export async function POST(
   const languageVariant = templateMeta.supportsVariantToggle
     ? parsed.data.languageVariant ?? templateMeta.defaultVariant
     : templateMeta.defaultVariant;
+  const requestedSlug = parsed.data.slug;
+  const baseSlug = requestedSlug || toSlug(name);
 
   try {
     await connectToDatabase();
 
-    const slug = parsed.data.slug || toSlug(name);
+    const slug = await findAvailableSlug(
+      new mongoose.Types.ObjectId(user.id),
+      baseSlug
+    );
     if (slug.length < 2) {
       return NextResponse.json(
         { error: "Project name must contain at least 2 alphanumeric characters" },
         { status: 400 }
       );
-    }
-
-    const existing = await ProjectModel.findOne({ workspaceId, slug })
-      .select("_id")
-      .lean();
-    if (existing) {
-      return NextResponse.json(
-        { error: "Project slug already taken in this workspace" },
-        { status: 409 }
-      );
-    }
-
-    let groupId: string | undefined;
-    if (rawGroupId) {
-      if (!mongoose.Types.ObjectId.isValid(rawGroupId)) {
-        return NextResponse.json({ error: "Invalid group ID" }, { status: 400 });
-      }
-      const group = await GroupModel.findById(rawGroupId)
-        .select("workspaceId")
-        .lean<{ _id: mongoose.Types.ObjectId; workspaceId: mongoose.Types.ObjectId } | null>();
-      if (!group || group.workspaceId.toString() !== workspaceId) {
-        return NextResponse.json(
-          { error: "Group not found in this workspace" },
-          { status: 404 }
-        );
-      }
-      groupId = group._id.toString();
     }
 
     let customFiles: TemplateFileSpec[] | undefined;
@@ -277,13 +265,11 @@ export async function POST(
         customFiles: starterSpecs,
       });
 
-      project = await ProjectModel.create({
+      const projectData = {
         _id: projectId,
         name,
-        slug,
         description: resolvedDescription,
-        workspaceId,
-        groupId,
+        ownerId: user.id,
         template,
         languageVariant,
         framework: templateMeta.framework,
@@ -292,15 +278,39 @@ export async function POST(
         runtimeConfig,
         depsHash,
         rootFolderId: rootFolder._id,
+      };
+      let candidateSlug = slug;
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          project = await ProjectModel.create({
+            ...projectData,
+            slug: candidateSlug,
+          });
+          break;
+        } catch (error) {
+          if (!isDuplicateSlugError(error) || attempt >= 4) {
+            throw error;
+          }
+          candidateSlug = await findAvailableSlug(
+            new mongoose.Types.ObjectId(user.id),
+            baseSlug,
+            true
+          );
+        }
+      }
+      await MembershipModel.create({
+        userId: user.id,
+        projectId: project._id,
+        role: "owner",
       });
     } catch (error) {
+      await MembershipModel.deleteMany({ projectId });
       await ProjectFileModel.deleteMany({ projectId });
       await ProjectModel.findByIdAndDelete(projectId);
       throw error;
     }
 
     await recordActivity({
-      workspaceId,
       projectId: project._id,
       actorId: user.id,
       action: aiGenerated ? "project.generated_ai" : "project.created",
@@ -313,8 +323,7 @@ export async function POST(
       {
         project: {
           id: project._id.toString(),
-          workspaceId: project.workspaceId.toString(),
-          groupId: project.groupId?.toString(),
+          role: "owner",
           name: project.name,
           slug: project.slug,
           description: project.description,
@@ -337,14 +346,20 @@ export async function POST(
         { status: error.status }
       );
     }
-    if (
-      typeof error === "object" &&
-      error !== null &&
-      "code" in error &&
-      error.code === 11000
-    ) {
+    if (isDuplicateKeyError(error)) {
+      console.error("Project creation hit a database unique-index conflict", {
+        keyPattern:
+          typeof error === "object" &&
+          error !== null &&
+          "keyPattern" in error
+            ? error.keyPattern
+            : undefined,
+      });
       return NextResponse.json(
-        { error: "Project slug already taken in this workspace" },
+        {
+          error:
+            "A database unique index is blocking project creation. Back up the database, run npm run migrate:projects, and retry.",
+        },
         { status: 409 }
       );
     }

@@ -1,4 +1,4 @@
-import "dotenv/config";
+import { loadEnvConfig } from "@next/env";
 import { createServer } from "node:http";
 import { Server } from "socket.io";
 import { createAdapter } from "@socket.io/redis-adapter";
@@ -7,9 +7,12 @@ import { isIgnoredRuntimePath } from "../src/lib/constants";
 import { connectToDatabase } from "../src/lib/db";
 import { getServerEnv } from "../src/lib/env";
 import { getServiceLogger } from "../src/lib/logger";
-import { canManageFiles, canReadFiles } from "../src/lib/rbac";
+import { canManageFiles, canWriteProject } from "../src/lib/rbac";
 import { createRedisConnection, getRedisKey } from "../src/lib/redis";
+import { resolveProjectRole } from "../src/lib/server-context";
 import { MessageModel } from "../src/models/message.model";
+
+loadEnvConfig(process.cwd());
 
 const log = getServiceLogger("socket");
 
@@ -73,7 +76,7 @@ async function startSocketServer() {
     log.info("REDIS_URL not set; running Socket.IO in single-node mode");
   }
 
-  io.use((socket, next) => {
+  io.use(async (socket, next) => {
     const token =
       typeof socket.handshake.auth?.token === "string"
         ? socket.handshake.auth.token
@@ -83,8 +86,18 @@ async function startSocketServer() {
       next(new Error("Unauthorized"));
       return;
     }
-    (socket.data as SocketAuthData).user = payload;
-    next();
+    try {
+      const role = await resolveProjectRole(payload.projectId, payload.userId);
+      if (!role) {
+        next(new Error("Unauthorized"));
+        return;
+      }
+      (socket.data as SocketAuthData).user = { ...payload, role };
+      next();
+    } catch (error) {
+      log.error({ err: error }, "Failed to authorize project socket");
+      next(new Error("Unauthorized"));
+    }
   });
 
   io.on("connection", (socket) => {
@@ -92,7 +105,14 @@ async function startSocketServer() {
     const room = projectRoom(user.projectId);
     void socket.join(room);
 
-    socket.on("chat:typing", (data: { isTyping?: boolean }) => {
+    socket.on("chat:typing", async (data: { isTyping?: boolean }) => {
+      try {
+        const role = await resolveProjectRole(user.projectId, user.userId);
+        if (!role || !canWriteProject(role)) return;
+      } catch (error) {
+        log.error({ err: error }, "Failed to authorize project typing event");
+        return;
+      }
       socket.to(room).emit("chat:typing", {
         userId: user.userId,
         name: user.name,
@@ -109,10 +129,6 @@ async function startSocketServer() {
         },
         ack?: (res: { ok: boolean; error?: string }) => void
       ) => {
-        if (!canReadFiles(user.role)) {
-          ack?.({ ok: false, error: "Forbidden" });
-          return;
-        }
         const content =
           typeof data?.content === "string" ? data.content.trim().slice(0, 4000) : "";
         if (!content) {
@@ -121,9 +137,13 @@ async function startSocketServer() {
         }
 
         try {
+          const role = await resolveProjectRole(user.projectId, user.userId);
+          if (!role || !canWriteProject(role)) {
+            ack?.({ ok: false, error: "Forbidden" });
+            return;
+          }
           await connectToDatabase();
           const saved = await MessageModel.create({
-            workspaceId: user.workspaceId,
             projectId: user.projectId,
             senderId: user.userId,
             content,
@@ -154,8 +174,15 @@ async function startSocketServer() {
 
     socket.on(
       "files:changed",
-      (data: { paths?: string[]; source?: string; deletedPaths?: string[] }) => {
-        if (!canManageFiles(user.role)) return;
+      async (data: { paths?: string[]; source?: string; deletedPaths?: string[] }) => {
+        let role;
+        try {
+          role = await resolveProjectRole(user.projectId, user.userId);
+        } catch (error) {
+          log.error({ err: error }, "Failed to authorize project file event");
+          return;
+        }
+        if (!role || !canManageFiles(role)) return;
         const paths = (data?.paths ?? []).filter((p) => !isIgnoredRuntimePath(p));
         const deletedPaths = (data?.deletedPaths ?? []).filter(
           (p) => !isIgnoredRuntimePath(p)
@@ -173,8 +200,15 @@ async function startSocketServer() {
       }
     );
 
-    socket.on("deps:updated", (data: { filePath?: string }) => {
-      if (!canManageFiles(user.role)) return;
+    socket.on("deps:updated", async (data: { filePath?: string }) => {
+      let role;
+      try {
+        role = await resolveProjectRole(user.projectId, user.userId);
+      } catch (error) {
+        log.error({ err: error }, "Failed to authorize project dependency event");
+        return;
+      }
+      if (!role || !canManageFiles(role)) return;
       socket.to(room).emit("deps:updated", {
         filePath: data?.filePath ?? "/package.json",
         updatedByUserId: user.userId,

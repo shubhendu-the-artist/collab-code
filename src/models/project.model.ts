@@ -8,8 +8,7 @@ import {
 } from "@/types/domain";
 
 export interface IProject extends Document {
-  workspaceId: mongoose.Types.ObjectId;
-  groupId?: mongoose.Types.ObjectId;
+  ownerId: mongoose.Types.ObjectId;
   name: string;
   slug: string;
   description?: string;
@@ -36,14 +35,11 @@ export interface IProject extends Document {
 
 const projectSchema = new Schema<IProject>(
   {
-    workspaceId: {
+    ownerId: {
       type: Schema.Types.ObjectId,
-      ref: "Workspace",
+      ref: "User",
       required: true,
-    },
-    groupId: {
-      type: Schema.Types.ObjectId,
-      ref: "Group",
+      index: true,
     },
     name: {
       type: String,
@@ -129,10 +125,9 @@ const projectSchema = new Schema<IProject>(
   }
 );
 
-projectSchema.index({ workspaceId: 1, slug: 1 }, { unique: true });
-projectSchema.index({ workspaceId: 1, updatedAt: -1 });
-projectSchema.index({ workspaceId: 1, createdAt: -1 });
-projectSchema.index({ groupId: 1, createdAt: -1 });
+projectSchema.index({ ownerId: 1, slug: 1 }, { unique: true });
+projectSchema.index({ ownerId: 1, updatedAt: -1 });
+projectSchema.index({ ownerId: 1, createdAt: -1 });
 
 export const ProjectModel: Model<IProject> =
   (mongoose.models.Project as Model<IProject> | undefined) ??

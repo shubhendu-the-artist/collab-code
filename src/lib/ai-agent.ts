@@ -14,15 +14,12 @@ import {
   selectRelevantProjectFiles,
 } from "@/lib/ai-context";
 import { detectLanguageFromFilename, isIgnoredRuntimePath } from "@/lib/constants";
-import { connectToDatabase } from "@/lib/db";
 import { enqueueBackgroundJob } from "@/lib/queue";
 import { canManageFiles, canReadFiles } from "@/lib/rbac";
 import { publishProjectEvent } from "@/lib/redis";
-import { MembershipModel } from "@/models/membership.model";
 import { ProjectFileModel } from "@/models/project-file.model";
-import { ProjectModel } from "@/models/project.model";
-import { WorkspaceModel } from "@/models/workspace.model";
-import type { WorkspaceRole } from "@/types/domain";
+import { resolveProjectAccess } from "@/lib/server-context";
+import type { ProjectRole } from "@/types/domain";
 
 const MAX_FILE_CONTENT = 40_000;
 const MAX_TOOL_CALLS = 12;
@@ -118,9 +115,7 @@ const tools = [
 interface AgentProject {
   id: mongoose.Types.ObjectId;
   name: string;
-  workspaceId: mongoose.Types.ObjectId;
-  groupId?: mongoose.Types.ObjectId;
-  role: WorkspaceRole;
+  role: ProjectRole;
 }
 
 function isSensitivePath(path: string): boolean {
@@ -185,47 +180,23 @@ function redactSensitiveContent(content: string): string {
 }
 
 async function getAgentProject(
-  workspaceId: string,
   projectId: string,
   userId: string
 ): Promise<AgentProject> {
-  if (
-    !mongoose.Types.ObjectId.isValid(workspaceId) ||
-    !mongoose.Types.ObjectId.isValid(projectId)
-  ) {
-    throw new AiServiceError("Workspace or project not found", 404);
+  const access = await resolveProjectAccess(projectId, userId);
+  if (access.errorResponse) {
+    throw new AiServiceError(
+      access.errorResponse.status === 404
+        ? "Project not found"
+        : "You are not a member of this project",
+      access.errorResponse.status
+    );
   }
-
-  await connectToDatabase();
-  const [workspace, project] = await Promise.all([
-    WorkspaceModel.findById(workspaceId).lean(),
-    ProjectModel.findById(projectId).lean(),
-  ]);
-  if (!workspace || !project || project.workspaceId.toString() !== workspaceId) {
-    throw new AiServiceError("Workspace or project not found", 404);
-  }
+  const { project, role } = access;
   if (project.settings?.enableAiAssistant === false) {
     throw new AiServiceError("AI assistant is disabled for this project", 403);
   }
 
-  const membership =
-    (await MembershipModel.findOne({
-      userId,
-      workspaceId: workspace._id,
-      groupId: { $exists: false },
-    }).lean()) ??
-    (project.groupId
-      ? await MembershipModel.findOne({
-          userId,
-          workspaceId: workspace._id,
-          groupId: project.groupId,
-        }).lean()
-      : null);
-  if (!membership) {
-    throw new AiServiceError("Not a member of this workspace", 403);
-  }
-
-  const role = membership.role as WorkspaceRole;
   if (!canReadFiles(role)) {
     throw new AiServiceError("Insufficient permissions to read project files", 403);
   }
@@ -233,8 +204,6 @@ async function getAgentProject(
   return {
     id: project._id,
     name: project.name,
-    workspaceId: workspace._id,
-    groupId: project.groupId,
     role,
   };
 }
@@ -243,8 +212,10 @@ async function executeProjectTool(
   toolName: string,
   rawArguments: string,
   project: AgentProject,
-  canWrite: boolean
+  userId: string
 ): Promise<string> {
+  const currentProject = await getAgentProject(project.id.toString(), userId);
+  const canWrite = canManageFiles(currentProject.role);
   let args: unknown;
   try {
     args = JSON.parse(rawArguments);
@@ -305,7 +276,7 @@ async function executeProjectTool(
 
     if (toolName === "write_project_file") {
       if (!canWrite) {
-        return JSON.stringify({ error: "Your workspace role is read-only." });
+        return JSON.stringify({ error: "Your project role is read-only." });
       }
       const parsed = writeFileArgsSchema.safeParse(args);
       if (!parsed.success) {
@@ -590,7 +561,6 @@ async function buildInitialMessages(
 
 export async function createProjectAgentResponse(
   input: {
-    workspaceId: string;
     projectId: string;
     activeFilePath?: string;
     messages: AiMessage[];
@@ -599,11 +569,7 @@ export async function createProjectAgentResponse(
   userId: string,
   signal: AbortSignal
 ): Promise<Response> {
-  const project = await getAgentProject(
-    input.workspaceId,
-    input.projectId,
-    userId
-  );
+  const project = await getAgentProject(input.projectId, userId);
   const canWrite = canManageFiles(project.role);
   const messages = await buildInitialMessages(
     project,
@@ -668,7 +634,7 @@ export async function createProjectAgentResponse(
             call.function.name,
             call.function.arguments,
             project,
-            canWrite
+            userId
           );
           if (
             call.function.name === "write_project_file" &&
@@ -825,7 +791,7 @@ export async function createProjectAgentResponse(
                 call.function.name,
                 call.function.arguments,
                 project,
-                canWrite
+                userId
               );
               if (
                 call.function.name === "write_project_file" &&
@@ -895,7 +861,6 @@ export async function createProjectAgentResponse(
 }
 
 export const projectAgentRequestSchema = z.object({
-  workspaceId: z.string().regex(/^[a-f\d]{24}$/i),
   projectId: z.string().regex(/^[a-f\d]{24}$/i),
   activeFilePath: z.string().max(1024).optional(),
   messages: z.array(aiMessageSchema).min(1).max(40),

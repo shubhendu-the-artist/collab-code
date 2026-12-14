@@ -6,7 +6,6 @@ export interface IMessageReaction {
 }
 
 export interface IMessage extends Document {
-  workspaceId: mongoose.Types.ObjectId;
   projectId: mongoose.Types.ObjectId;
   senderId: mongoose.Types.ObjectId;
   content: string;
@@ -43,12 +42,6 @@ const reactionSchema = new Schema<IMessageReaction>(
 
 const messageSchema = new Schema<IMessage>(
   {
-    workspaceId: {
-      type: Schema.Types.ObjectId,
-      ref: "Workspace",
-      required: true,
-      index: true,
-    },
     projectId: {
       type: Schema.Types.ObjectId,
       ref: "Project",

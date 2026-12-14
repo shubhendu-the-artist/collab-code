@@ -7,7 +7,6 @@ import { resolveProjectAccess } from "@/lib/server-context";
 import { requireApiUser } from "@/lib/session";
 
 const collabTokenRequestSchema = z.object({
-  workspaceId: z.string().regex(/^[a-f\d]{24}$/i, "Invalid workspaceId"),
   projectId: z.string().regex(/^[a-f\d]{24}$/i, "Invalid projectId"),
 });
 
@@ -30,8 +29,8 @@ export async function POST(request: Request) {
     );
   }
 
-  const { workspaceId, projectId } = parsed.data;
-  const access = await resolveProjectAccess(workspaceId, projectId, user.id);
+  const { projectId } = parsed.data;
+  const access = await resolveProjectAccess(projectId, user.id);
   if (access.errorResponse) return access.errorResponse;
 
   if (!canReadFiles(access.role)) {
@@ -48,7 +47,6 @@ export async function POST(request: Request) {
       name: user.name,
       email: user.email,
       avatarColor: user.avatarColor,
-      workspaceId,
       projectId,
       role: access.role,
     });

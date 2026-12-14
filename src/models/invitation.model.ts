@@ -1,15 +1,10 @@
 import mongoose, { Schema, type Document, type Model } from "mongoose";
-import type { WorkspaceRole } from "@/types/domain";
-
-export type InvitationScope = "workspace" | "group" | "project";
+import type { ProjectRole } from "@/types/domain";
 
 export interface IInvitation extends Document {
-  workspaceId: mongoose.Types.ObjectId;
-  groupId?: mongoose.Types.ObjectId;
-  projectId?: mongoose.Types.ObjectId;
-  scope: InvitationScope;
+  projectIds: mongoose.Types.ObjectId[];
   email: string;
-  role: WorkspaceRole;
+  role: Exclude<ProjectRole, "owner">;
   token: string;
   invitedBy: mongoose.Types.ObjectId;
   acceptedBy?: mongoose.Types.ObjectId;
@@ -22,27 +17,15 @@ export interface IInvitation extends Document {
 
 const invitationSchema = new Schema<IInvitation>(
   {
-    workspaceId: {
-      type: Schema.Types.ObjectId,
-      ref: "Workspace",
+    projectIds: {
+      type: [{ type: Schema.Types.ObjectId, ref: "Project" }],
       required: true,
+      validate: {
+        validator: (projectIds: mongoose.Types.ObjectId[]) =>
+          projectIds.length > 0,
+        message: "An invitation must include at least one project",
+      },
       index: true,
-    },
-    groupId: {
-      type: Schema.Types.ObjectId,
-      ref: "Group",
-      index: true,
-    },
-    projectId: {
-      type: Schema.Types.ObjectId,
-      ref: "Project",
-      index: true,
-    },
-    scope: {
-      type: String,
-      enum: ["workspace", "group", "project"],
-      required: true,
-      default: "workspace",
     },
     email: {
       type: String,
@@ -53,9 +36,9 @@ const invitationSchema = new Schema<IInvitation>(
     },
     role: {
       type: String,
-      enum: ["owner", "admin", "developer", "viewer"],
+      enum: ["admin", "editor", "viewer"],
       required: true,
-      default: "developer",
+      default: "editor",
     },
     token: {
       type: String,
@@ -88,7 +71,7 @@ const invitationSchema = new Schema<IInvitation>(
   }
 );
 
-invitationSchema.index({ workspaceId: 1, email: 1, isRevoked: 1 });
+invitationSchema.index({ projectIds: 1, email: 1, isRevoked: 1 });
 invitationSchema.index({ token: 1 }, { unique: true });
 invitationSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 

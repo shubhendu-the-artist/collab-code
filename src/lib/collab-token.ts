@@ -1,14 +1,13 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import type { WorkspaceRole } from "@/types/domain";
+import type { ProjectRole } from "@/types/domain";
 
 export interface CollabTokenPayload {
   userId: string;
   name: string;
   email: string;
   avatarColor: string;
-  workspaceId: string;
   projectId: string;
-  role: WorkspaceRole;
+  role: ProjectRole;
   exp: number;
 }
 
@@ -72,7 +71,6 @@ export function verifyCollabToken(token: string): CollabTokenPayload | null {
     ) as Partial<CollabTokenPayload>;
     if (
       !parsed.userId ||
-      !parsed.workspaceId ||
       !parsed.projectId ||
       !parsed.role ||
       typeof parsed.exp !== "number"
@@ -87,7 +85,6 @@ export function verifyCollabToken(token: string): CollabTokenPayload | null {
       name: parsed.name ?? "Developer",
       email: parsed.email ?? "",
       avatarColor: parsed.avatarColor ?? "#38bdf8",
-      workspaceId: parsed.workspaceId,
       projectId: parsed.projectId,
       role: parsed.role,
       exp: parsed.exp,

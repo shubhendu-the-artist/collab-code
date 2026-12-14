@@ -246,7 +246,6 @@ const MonacoEditor = dynamic(() => import("@monaco-editor/react"), {
 
 interface ProjectWorkbenchProps {
   currentUser?: SessionUser | null;
-  workspaceId?: string;
   projectId?: string;
   onSaveStatusChange: (status: SaveStatus) => void;
   onProjectNameChange: (name: string) => void;
@@ -275,8 +274,8 @@ type FileDialogAction =
   | { kind: "create"; type: "file" | "folder"; parentId: string | null }
   | { kind: "rename"; file: FileNode };
 
-function projectApi(workspaceId: string, projectId: string): string {
-  return `/api/workspaces/${encodeURIComponent(workspaceId)}/projects/${encodeURIComponent(projectId)}`;
+function projectApi(projectId: string): string {
+  return `/api/projects/${encodeURIComponent(projectId)}`;
 }
 
 async function getErrorMessage(response: Response, fallback: string): Promise<string> {
@@ -325,7 +324,6 @@ function resolveLocalProjectPath(
 
 export function ProjectWorkbench({
   currentUser,
-  workspaceId,
   projectId,
   onSaveStatusChange,
   onProjectNameChange,
@@ -349,7 +347,7 @@ export function ProjectWorkbench({
   const [selectedFolderId, setSelectedFolderId] = React.useState<string | null>(
     null
   );
-  const [loading, setLoading] = React.useState(Boolean(workspaceId && projectId));
+  const [loading, setLoading] = React.useState(Boolean(projectId));
   const [error, setError] = React.useState<string | null>(null);
   const [dialogAction, setDialogAction] =
     React.useState<FileDialogAction | null>(null);
@@ -386,6 +384,7 @@ export function ProjectWorkbench({
   const [readOnly, setReadOnly] = React.useState(false);
   const [projectName, setProjectName] = React.useState<string | null>(null);
   const [editorReady, setEditorReady] = React.useState(false);
+  const [editorModelVersion, setEditorModelVersion] = React.useState(0);
   const [runtimeConfig, setRuntimeConfig] =
     React.useState<ProjectRuntimeConfig | undefined>();
   const [runtimeLoadedProjectId, setRuntimeLoadedProjectId] = React.useState<
@@ -420,7 +419,7 @@ export function ProjectWorkbench({
   const projectCategory = getTemplateMetadata(projectTemplate).category;
 
   const loadProject = React.useCallback(async () => {
-    if (!workspaceId || !projectId) {
+    if (!projectId) {
       onProjectTemplateNameChange(null);
       return;
     }
@@ -428,7 +427,7 @@ export function ProjectWorkbench({
     setError(null);
     onProjectTemplateNameChange(null);
     try {
-      const base = projectApi(workspaceId, projectId);
+      const base = projectApi(projectId);
       const [projectResponse, filesResponse] = await Promise.all([
         fetch(base),
         fetch(`${base}/files`),
@@ -507,7 +506,6 @@ export function ProjectWorkbench({
     onProjectNameChange,
     onProjectTemplateNameChange,
     projectId,
-    workspaceId,
   ]);
 
   React.useEffect(() => {
@@ -676,10 +674,10 @@ export function ProjectWorkbench({
     }
 
     const fetchFileContent = async (fileId: string): Promise<string> => {
-      if (!workspaceId || !projectId) return "";
+      if (!projectId) return "";
       try {
         const response = await fetch(
-          `${projectApi(workspaceId, projectId)}/files/${encodeURIComponent(fileId)}`
+          `${projectApi(projectId)}/files/${encodeURIComponent(fileId)}`
         );
         if (!response.ok) return "";
         const body = (await response.json()) as { file: ProjectFileResponse };
@@ -791,7 +789,7 @@ export function ProjectWorkbench({
     setPreviewHtml(documentHtml);
     setPreviewLoading(false);
     setPreviewError(null);
-  }, [files, previewRoute, projectCategory, projectId, tabs, workspaceId]);
+  }, [files, previewRoute, projectCategory, projectId, tabs]);
 
   React.useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -810,11 +808,11 @@ export function ProjectWorkbench({
 
     let cancelled = false;
     const timeout = window.setTimeout(async () => {
-      if (!workspaceId || !projectId) return;
+      if (!projectId) return;
       onSaveStatusChange("saving");
       try {
         const response = await fetch(
-          `${projectApi(workspaceId, projectId)}/files/${encodeURIComponent(activeTab.id)}`,
+          `${projectApi(projectId)}/files/${encodeURIComponent(activeTab.id)}`,
           {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
@@ -853,13 +851,12 @@ export function ProjectWorkbench({
     activeTab,
     onSaveStatusChange,
     projectId,
-    workspaceId,
   ]);
 
   const refreshFiles = React.useCallback(async () => {
-    if (!workspaceId || !projectId) return;
+    if (!projectId) return;
     try {
-      const response = await fetch(`${projectApi(workspaceId, projectId)}/files`);
+      const response = await fetch(`${projectApi(projectId)}/files`);
       if (!response.ok) {
         throw new Error(await getErrorMessage(response, "Failed to refresh files"));
       }
@@ -873,11 +870,11 @@ export function ProjectWorkbench({
           : "Failed to refresh files"
       );
     }
-  }, [projectId, workspaceId]);
+  }, [projectId]);
 
   const persistRuntimeSnapshot = React.useCallback(
     async (snapshot: ExportedRuntimeSnapshot) => {
-      if (!workspaceId || !projectId) return;
+      if (!projectId) return;
       const isAllowedRuntimePath = (filePath: string) =>
         !/(?:^|\/)(?:\.env[^/]*|\.npmrc|\.pypirc|id_rsa|id_ed25519)(?:\/|$)/i.test(
           filePath
@@ -897,7 +894,7 @@ export function ProjectWorkbench({
         return;
       }
 
-      const syncUrl = `${projectApi(workspaceId, projectId)}/files/sync`;
+      const syncUrl = `${projectApi(projectId)}/files/sync`;
       const sendBatches = async <T,>(
         values: T[],
         size: number,
@@ -928,7 +925,7 @@ export function ProjectWorkbench({
       runtimeTrackedPathsRef.current = currentPaths;
       await refreshFiles();
     },
-    [projectId, refreshFiles, workspaceId]
+    [projectId, refreshFiles]
   );
 
   const {
@@ -989,7 +986,6 @@ export function ProjectWorkbench({
     syncLatencyMs: collabSyncLatencyMs,
     bindMonaco,
   } = useCollab({
-    workspaceId,
     projectId,
     fileId: activeTab?.id,
     filePath: activeTab?.path,
@@ -1057,6 +1053,7 @@ export function ProjectWorkbench({
     bindMonaco,
     collabIsSynced,
     editorReady,
+    editorModelVersion,
   ]);
 
   React.useEffect(() => {
@@ -1087,14 +1084,13 @@ export function ProjectWorkbench({
 
   const syncPersistedFilesToRuntime = React.useCallback(async () => {
     if (
-      !workspaceId ||
       !projectId ||
       runtimeProjectIdRef.current !== projectId
     ) {
       return;
     }
     const response = await fetch(
-      `${projectApi(workspaceId, projectId)}/files?includeContent=true`
+      `${projectApi(projectId)}/files?includeContent=true`
     );
     if (!response.ok) {
       throw new Error(
@@ -1120,11 +1116,11 @@ export function ProjectWorkbench({
       await syncRuntimeFile(file.path, file.content ?? "");
     }
     runtimeTrackedPathsRef.current = currentPaths;
-  }, [projectId, removeRuntimeEntry, syncRuntimeFile, workspaceId]);
+  }, [projectId, removeRuntimeEntry, syncRuntimeFile]);
 
   const refreshAfterAgent = React.useCallback(async () => {
     await refreshFiles();
-    if (!workspaceId || !projectId) return;
+    if (!projectId) return;
     try {
       await syncPersistedFilesToRuntime();
     } catch (syncError) {
@@ -1140,7 +1136,7 @@ export function ProjectWorkbench({
       cleanTabs.map(async (tab) => {
         try {
           const response = await fetch(
-            `${projectApi(workspaceId, projectId)}/files/${encodeURIComponent(tab.id)}`
+            `${projectApi(projectId)}/files/${encodeURIComponent(tab.id)}`
           );
           if (!response.ok) return null;
           const body = (await response.json()) as {
@@ -1172,7 +1168,7 @@ export function ProjectWorkbench({
         };
       })
     );
-  }, [projectId, refreshFiles, syncPersistedFilesToRuntime, tabs, workspaceId]);
+  }, [projectId, refreshFiles, syncPersistedFilesToRuntime, tabs]);
 
   React.useEffect(() => {
     const handleAgentFinished = () => {
@@ -1187,7 +1183,6 @@ export function ProjectWorkbench({
   }, [refreshAfterAgent]);
 
   const { emitFilesChanged } = useProjectSocket({
-    workspaceId,
     projectId,
     enabled: projectRealtimeCollab,
     onFilesChanged: React.useCallback(
@@ -1361,7 +1356,7 @@ export function ProjectWorkbench({
   }, [terminalState.activeTerminalId]);
 
   const handleRunProject = React.useCallback(async () => {
-    if (!workspaceId || !projectId) return;
+    if (!projectId) return;
     clearConsole();
     clearBrowserConsole();
     setError(null);
@@ -1385,7 +1380,7 @@ export function ProjectWorkbench({
       }
 
       const response = await fetch(
-        `${projectApi(workspaceId, projectId)}/files?includeContent=true`
+        `${projectApi(projectId)}/files?includeContent=true`
       );
       if (!response.ok) {
         throw new Error(await getErrorMessage(response, "Failed to load project files"));
@@ -1462,7 +1457,6 @@ export function ProjectWorkbench({
     runtimeConfig,
     syncRuntimeFile,
     tabs,
-    workspaceId,
   ]);
 
   const handleInstallDependencies = React.useCallback(async () => {
@@ -1482,7 +1476,7 @@ export function ProjectWorkbench({
 
   const openFile = React.useCallback(
     async (file: FileNode) => {
-      if (!workspaceId || !projectId) return;
+      if (!projectId) return;
       if (!isSupportedFile(file.name)) {
         setError("This file type is not supported by the editor.");
         return;
@@ -1494,7 +1488,7 @@ export function ProjectWorkbench({
       }
       try {
         const response = await fetch(
-          `${projectApi(workspaceId, projectId)}/files/${encodeURIComponent(file.id)}`
+          `${projectApi(projectId)}/files/${encodeURIComponent(file.id)}`
         );
         if (!response.ok) {
           throw new Error(await getErrorMessage(response, "Failed to open file"));
@@ -1522,7 +1516,7 @@ export function ProjectWorkbench({
         );
       }
     },
-    [onSaveStatusChange, projectId, tabs, workspaceId]
+    [onSaveStatusChange, projectId, tabs]
   );
 
   const closeTab = (tab: EditorDocument) => {
@@ -1552,7 +1546,7 @@ export function ProjectWorkbench({
 
   const submitFileDialog = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!workspaceId || !projectId || !dialogAction) return;
+    if (!projectId || !dialogAction) return;
     const baseName = dialogName.trim();
     if (!baseName) return;
     const name =
@@ -1575,7 +1569,7 @@ export function ProjectWorkbench({
     setMutationLoading(true);
     setError(null);
     try {
-      const base = projectApi(workspaceId, projectId);
+      const base = projectApi(projectId);
       const response =
         dialogAction.kind === "create"
           ? await fetch(`${base}/files`, {
@@ -1636,12 +1630,12 @@ export function ProjectWorkbench({
   };
 
   const deleteFile = async (file: FileNode) => {
-    if (!workspaceId || !projectId) return;
+    if (!projectId) return;
     if (!window.confirm(`Delete ${file.name}?`)) return;
     setError(null);
     try {
       const response = await fetch(
-        `${projectApi(workspaceId, projectId)}/files/${encodeURIComponent(file.id)}`,
+        `${projectApi(projectId)}/files/${encodeURIComponent(file.id)}`,
         { method: "DELETE" }
       );
       if (!response.ok) {
@@ -1708,7 +1702,7 @@ export function ProjectWorkbench({
     [activeFileId, onSaveStatusChange]
   );
 
-  if (!workspaceId || !projectId) {
+  if (!projectId) {
     return (
       <main className="flex min-w-0 flex-1 items-center justify-center bg-background p-6">
         <EmptyState
@@ -2149,13 +2143,19 @@ export function ProjectWorkbench({
                 editorRef.current = editor;
                 editorModelRef.current = model;
                 setEditorReady(true);
+                const modelChangeDisposable = editor.onDidChangeModel(() => {
+                  editorModelRef.current = editor.getModel();
+                  setEditorModelVersion((version) => version + 1);
+                });
 
                 if (!registeredHtmlCompletionMonaco.has(monaco)) {
                   registeredHtmlCompletionMonaco.add(monaco);
                   monaco.languages.registerCompletionItemProvider(
                     ["html", "javascript", "typescript", "css", "json", "text", "plaintext"],
                     {
-                      triggerCharacters: ["<"],
+                      triggerCharacters: Array.from(
+                        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-<"
+                      ),
                       provideCompletionItems: (
                         currentModel: Monaco.editor.ITextModel,
                         position: Monaco.Position
@@ -2164,24 +2164,55 @@ export function ProjectWorkbench({
                           const linePrefix = currentModel
                             .getLineContent(position.lineNumber)
                             .slice(0, position.column - 1);
-                          const tagPrefix = /<\/?[a-zA-Z]?[\w-]*$/.exec(
-                            linePrefix
-                          );
+                          const isInsideTag =
+                            linePrefix.lastIndexOf("<") >
+                            linePrefix.lastIndexOf(">");
+                          const tagPrefix = isInsideTag
+                            ? /<\/?([a-zA-Z]?[\w-]*)$/.exec(linePrefix)
+                            : null;
                           if (tagPrefix) {
-                            const tagStartColumn =
-                              tagPrefix.index +
-                              (tagPrefix[0].startsWith("</") ? 3 : 2);
+                            const typedTag = tagPrefix[1];
                             const tagRange = {
                               startLineNumber: position.lineNumber,
                               endLineNumber: position.lineNumber,
-                              startColumn: tagStartColumn,
+                              startColumn:
+                                linePrefix.length - typedTag.length + 1,
                               endColumn: position.column,
                             };
                             return {
-                              suggestions: HTML_TAGS.map((tag) => ({
+                              suggestions: HTML_TAGS.filter((tag) =>
+                                tag.startsWith(typedTag.toLowerCase())
+                              ).map((tag) => ({
                                 label: tag,
                                 kind: monaco.languages.CompletionItemKind.Keyword,
                                 insertText: tag,
+                                range: tagRange,
+                              })),
+                            };
+                          }
+
+                          const bareTagPrefix = /(?:^|\s)([a-zA-Z][\w-]*)$/.exec(
+                            linePrefix
+                          );
+                          if (bareTagPrefix) {
+                            const typedTag = bareTagPrefix[1];
+                            const tagRange = {
+                              startLineNumber: position.lineNumber,
+                              endLineNumber: position.lineNumber,
+                              startColumn: position.column - typedTag.length,
+                              endColumn: position.column,
+                            };
+                            return {
+                              suggestions: HTML_TAGS.filter((tag) =>
+                                tag.startsWith(typedTag.toLowerCase())
+                              ).map((tag) => ({
+                                label: `<${tag}></${tag}>`,
+                                filterText: tag,
+                                kind: monaco.languages.CompletionItemKind.Snippet,
+                                insertText: `<${tag}>$0</${tag}>`,
+                                insertTextRules:
+                                  monaco.languages.CompletionItemInsertTextRule
+                                    .InsertAsSnippet,
                                 range: tagRange,
                               })),
                             };
@@ -2252,6 +2283,7 @@ export function ProjectWorkbench({
                 });
 
                 return () => {
+                  modelChangeDisposable.dispose();
                   autoCloseDisposable.dispose();
                   collabBindingCleanupRef.current?.();
                   collabBindingCleanupRef.current = null;

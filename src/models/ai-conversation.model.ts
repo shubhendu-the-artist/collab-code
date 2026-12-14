@@ -35,7 +35,6 @@ export interface IAIConversationProposal {
 }
 
 export interface IAIConversation extends Document {
-  workspaceId: mongoose.Types.ObjectId;
   projectId: mongoose.Types.ObjectId;
   userId: mongoose.Types.ObjectId;
   title: string;
@@ -103,12 +102,6 @@ const aiProposalSchema = new Schema<IAIConversationProposal>(
 
 const aiConversationSchema = new Schema<IAIConversation>(
   {
-    workspaceId: {
-      type: Schema.Types.ObjectId,
-      ref: "Workspace",
-      required: true,
-      index: true,
-    },
     projectId: {
       type: Schema.Types.ObjectId,
       ref: "Project",

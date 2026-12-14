@@ -1,11 +1,11 @@
-export const WORKSPACE_ROLES = [
+export const PROJECT_ROLES = [
   "owner",
   "admin",
-  "developer",
+  "editor",
   "viewer",
 ] as const;
 
-export type WorkspaceRole = (typeof WORKSPACE_ROLES)[number];
+export type ProjectRole = (typeof PROJECT_ROLES)[number];
 
 export const PROJECT_TEMPLATE_IDS = [
   "static-html",
@@ -66,30 +66,8 @@ export type WebContainerRuntimeStatus =
   | "running"
   | "error";
 
-export interface WorkspaceSummary {
-  id: string;
-  name: string;
-  slug: string;
-  description?: string;
-  role: WorkspaceRole;
-  memberCount: number;
-  projectCount: number;
-  updatedAt: string;
-}
-
-export interface GroupSummary {
-  id: string;
-  workspaceId: string;
-  name: string;
-  description?: string;
-  memberCount: number;
-}
-
 export interface ProjectSummary {
   id: string;
-  workspaceId: string;
-  groupId?: string;
-  groupName?: string;
   name: string;
   slug: string;
   description?: string;
@@ -147,7 +125,7 @@ export interface CollaboratorPresence {
   userId: string;
   name: string;
   color: string;
-  role?: WorkspaceRole;
+  role?: ProjectRole;
   activeFilePath?: string;
   cursorLine?: number;
   cursorColumn?: number;

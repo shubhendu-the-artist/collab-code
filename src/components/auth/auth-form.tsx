@@ -35,6 +35,7 @@ export function AuthForm({ mode, callbackUrl }: AuthFormProps) {
   const safeRedirect = sanitizeCallbackUrl(callbackUrl);
 
   const [name, setName] = React.useState("");
+  const [username, setUsername] = React.useState("");
   const [email, setEmail] = React.useState("");
   const [password, setPassword] = React.useState("");
   const [error, setError] = React.useState<string | null>(null);
@@ -47,7 +48,7 @@ export function AuthForm({ mode, callbackUrl }: AuthFormProps) {
     setError(null);
 
     if (isRegister) {
-      const parsed = registerSchema.safeParse({ name, email, password });
+      const parsed = registerSchema.safeParse({ name, username, email, password });
       if (!parsed.success) {
         const firstIssue = parsed.error.issues[0];
         setError(firstIssue?.message ?? "Please check your registration details.");
@@ -133,7 +134,7 @@ export function AuthForm({ mode, callbackUrl }: AuthFormProps) {
             <CardDescription>
               {isRegister
                 ? "Collaborate on code in real time with integrated chat and Nemotron AI."
-                : "Access your workspaces, projects, and live coding sessions."}
+                : "Access your projects and live coding sessions."}
             </CardDescription>
           </CardHeader>
 
@@ -172,6 +173,30 @@ export function AuthForm({ mode, callbackUrl }: AuthFormProps) {
                       className="pl-8"
                     />
                   </div>
+                </div>
+              ) : null}
+
+              {isRegister ? (
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="username"
+                    className="block text-xs font-medium text-foreground"
+                  >
+                    Username
+                  </label>
+                  <Input
+                    id="username"
+                    name="username"
+                    type="text"
+                    autoComplete="username"
+                    required
+                    minLength={3}
+                    maxLength={30}
+                    disabled={submitting}
+                    value={username}
+                    onChange={(event) => setUsername(event.target.value)}
+                    placeholder="ada-lovelace"
+                  />
                 </div>
               ) : null}
 

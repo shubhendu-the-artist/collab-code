@@ -4,13 +4,11 @@ import { create } from "zustand";
 import type { BottomPanelTab, LeftSidebarTab } from "@/types/domain";
 
 interface LayoutState {
-  activeWorkspaceId: string | null;
   leftSidebarOpen: boolean;
   leftSidebarTab: LeftSidebarTab;
   explorerOpen: boolean;
   bottomPanelOpen: boolean;
   bottomPanelTab: BottomPanelTab;
-  setActiveWorkspaceId: (workspaceId: string | null) => void;
   setLeftSidebarOpen: (open: boolean) => void;
   toggleLeftSidebar: () => void;
   setLeftSidebarTab: (tab: LeftSidebarTab) => void;
@@ -23,7 +21,6 @@ interface LayoutState {
 }
 
 const DEFAULT_LAYOUT = {
-  activeWorkspaceId: null,
   leftSidebarOpen: true,
   leftSidebarTab: "ai" as LeftSidebarTab,
   explorerOpen: true,
@@ -33,7 +30,6 @@ const DEFAULT_LAYOUT = {
 
 export const useLayoutStore = create<LayoutState>((set) => ({
   ...DEFAULT_LAYOUT,
-  setActiveWorkspaceId: (activeWorkspaceId) => set({ activeWorkspaceId }),
   setLeftSidebarOpen: (leftSidebarOpen) => set({ leftSidebarOpen }),
   toggleLeftSidebar: () =>
     set((state) => ({ leftSidebarOpen: !state.leftSidebarOpen })),

@@ -25,7 +25,7 @@ This document summarizes the architectural and performance improvements implemen
 
 ## 4. Real-Time Collaboration (`server/hocuspocus.ts`, `src/hooks/use-collab.ts`, `src/lib/collab-client-token.ts`)
 
-- **Shared WebSocket multiplexing & token caching**: `getCachedCollabToken` caches project tokens per `(workspaceId, projectId)`. `useCollab` maintains one `HocuspocusProviderWebsocket` per project and attaches per-file `HocuspocusProvider` instances (`flushDelay: 40`) so switching tabs does not re-open WebSockets or re-fetch tokens.
+- **Shared WebSocket multiplexing & token caching**: `getCachedCollabToken` caches project-scoped tokens by project ID. `useCollab` maintains one `HocuspocusProviderWebsocket` per project and attaches per-file `HocuspocusProvider` instances (`flushDelay: 40`) so switching tabs does not re-open WebSockets or re-fetch tokens.
 - **Source-only synchronization**: `onLoadDocument` and `useCollab` reject `node_modules` and ignored runtime paths (`isIgnoredRuntimePath`).
 - **Write deduplication & Redis horizontal scaling**: `server/hocuspocus.ts` tracks last-persisted `contentHash` per document to skip no-op MongoDB writes and publishes/applies Yjs updates over Redis pub/sub (`devsync:yjs:*`) when `REDIS_URL` is configured.
 
@@ -39,7 +39,7 @@ This document summarizes the architectural and performance improvements implemen
 ## 6. MongoDB Schemas, Indexes, Pagination & Batch Persistence
 
 - **Connection pooling (`src/lib/db.ts`)**: Configured `maxPoolSize: 20`, `minPoolSize: 2`, `maxIdleTimeMS: 30000`, and `socketTimeoutMS: 45000`.
-- **Indexes & schemas**: Removed duplicate single-field indexes on `Workspace`, `Project`, `ProjectFile`, `YjsDocument`, `Message`, and `Activity`; added compound indexes matching query/sort patterns (`{ projectId: 1, isDeleted: 1, type: -1, name: 1 }`, `{ projectId: 1, deletedAt: 1, createdAt: -1 }`, `{ workspaceId: 1, updatedAt: -1 }`); added `depsHash` and cached `aiSummary` fields to `ProjectModel`.
+- **Indexes & schemas**: Project ownership, membership, invitations, files, chat, AI conversations, and activity are project-scoped. Added compound indexes matching query/sort patterns (`{ projectId: 1, isDeleted: 1, type: -1, name: 1 }`, `{ projectId: 1, deletedAt: 1, createdAt: -1 }`); added `depsHash` and cached `aiSummary` fields to `ProjectModel`. Runtime performance metrics are visible in Editor Settings.
 - **Pagination (`src/lib/pagination.ts`)**: Added cursor/offset pagination to `/projects`, `/files`, `/members`, `/invitations`, and the new `/messages` endpoint.
 - **Batch persistence (`src/lib/project-fs.ts`, `src/lib/project-starter-files.ts`, `files/sync/route.ts`)**: Replaced per-file sequential DB loops with `batchEnsureFolders`, single-query `contentHash` deduplication, and `ProjectFileModel.bulkWrite`.
 
@@ -51,7 +51,7 @@ This document summarizes the architectural and performance improvements implemen
 
 ## 8. Measured Benchmarks (`npm run benchmark` / Client Telemetry)
 
-Measured via `npx tsx scripts/benchmark.ts` (Node.js v24.21.0) and client-side `RuntimePerfMetrics` (`src/lib/perf.ts`, visible in Workspace Settings):
+Measured via `npx tsx scripts/benchmark.ts` (Node.js v24.21.0) and client-side `RuntimePerfMetrics` (`src/lib/perf.ts`, visible in project settings):
 
 - **Template + Lockfile Generation**: 8 templates (7 with lockfileVersion 3 `package-lock.json`) generated in **15.48 ms**.
 - **Incremental FS Sync Payload (201 files, 1 edited)**: Full tree `123,840 bytes` (`1.54 ms`) vs incremental diff `569 bytes` (`1.16 ms`) — **99.5% payload reduction**.

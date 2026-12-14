@@ -11,11 +11,10 @@ export type DevsyncJobPayload =
   | {
       name: "activity.record";
       data: {
-        workspaceId: string;
         projectId?: string;
         actorId: string;
         action: string;
-        targetType: "workspace" | "project" | "file" | "group" | "member" | "ai";
+        targetType: "project" | "file" | "member" | "ai";
         targetId?: string;
         summary: string;
         metadata?: Record<string, unknown>;

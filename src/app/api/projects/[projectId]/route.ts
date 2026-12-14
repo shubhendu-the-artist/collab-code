@@ -10,6 +10,8 @@ import {
 import { recordActivity, resolveProjectAccess } from "@/lib/server-context";
 import { requireApiUser } from "@/lib/session";
 import { AIConversationModel } from "@/models/ai-conversation.model";
+import { InvitationModel } from "@/models/invitation.model";
+import { MembershipModel } from "@/models/membership.model";
 import { MessageModel } from "@/models/message.model";
 import { ProjectFileModel } from "@/models/project-file.model";
 import { ProjectModel } from "@/models/project.model";
@@ -40,8 +42,7 @@ const updateProjectSchema = z.object({
 
 interface PopulatedProjectRecord {
   _id: mongoose.Types.ObjectId;
-  workspaceId: mongoose.Types.ObjectId;
-  groupId?: { _id: mongoose.Types.ObjectId; name: string } | null;
+  ownerId: mongoose.Types.ObjectId;
   name: string;
   slug: string;
   description?: string;
@@ -59,9 +60,6 @@ interface PopulatedProjectRecord {
 function serializeProject(project: PopulatedProjectRecord) {
   return {
     id: project._id.toString(),
-    workspaceId: project.workspaceId.toString(),
-    groupId: project.groupId?._id?.toString(),
-    groupName: project.groupId?.name,
     name: project.name,
     slug: project.slug,
     description: project.description,
@@ -79,13 +77,13 @@ function serializeProject(project: PopulatedProjectRecord) {
 
 export async function GET(
   _request: Request,
-  { params }: { params: Promise<{ workspaceId: string; projectId: string }> }
+  { params }: { params: Promise<{ projectId: string }> }
 ) {
   const { user, errorResponse } = await requireApiUser();
   if (errorResponse) return errorResponse;
 
-  const { workspaceId, projectId } = await params;
-  const access = await resolveProjectAccess(workspaceId, projectId, user.id);
+  const { projectId } = await params;
+  const access = await resolveProjectAccess(projectId, user.id);
   if (access.errorResponse) return access.errorResponse;
 
   if (!canReadProject(access.role)) {
@@ -98,7 +96,6 @@ export async function GET(
   try {
     await connectToDatabase();
     const populatedProject = await ProjectModel.findById(projectId)
-      .populate("groupId", "name")
       .lean<PopulatedProjectRecord | null>();
 
     if (!populatedProject) {
@@ -119,13 +116,13 @@ export async function GET(
 
 export async function PATCH(
   request: Request,
-  { params }: { params: Promise<{ workspaceId: string; projectId: string }> }
+  { params }: { params: Promise<{ projectId: string }> }
 ) {
   const { user, errorResponse } = await requireApiUser();
   if (errorResponse) return errorResponse;
 
-  const { workspaceId, projectId } = await params;
-  const access = await resolveProjectAccess(workspaceId, projectId, user.id);
+  const { projectId } = await params;
+  const access = await resolveProjectAccess(projectId, user.id);
   if (access.errorResponse) return access.errorResponse;
 
   if (!canManageProjectSettings(access.role)) {
@@ -157,7 +154,6 @@ export async function PATCH(
       { $set: parsed.data },
       { new: true, runValidators: true }
     )
-      .populate("groupId", "name")
       .lean<PopulatedProjectRecord | null>();
 
     if (!updated) {
@@ -175,13 +171,13 @@ export async function PATCH(
 
 export async function DELETE(
   _request: Request,
-  { params }: { params: Promise<{ workspaceId: string; projectId: string }> }
+  { params }: { params: Promise<{ projectId: string }> }
 ) {
   const { user, errorResponse } = await requireApiUser();
   if (errorResponse) return errorResponse;
 
-  const { workspaceId, projectId } = await params;
-  const access = await resolveProjectAccess(workspaceId, projectId, user.id);
+  const { projectId } = await params;
+  const access = await resolveProjectAccess(projectId, user.id);
   if (access.errorResponse) return access.errorResponse;
 
   if (!canDeleteProject(access.role)) {
@@ -196,6 +192,8 @@ export async function DELETE(
 
     await Promise.all([
       ProjectModel.findByIdAndDelete(projectId),
+      MembershipModel.deleteMany({ projectId }),
+      InvitationModel.deleteMany({ projectIds: projectId }),
       ProjectFileModel.deleteMany({ projectId }),
       YjsDocumentModel.deleteMany({ projectId }),
       MessageModel.deleteMany({ projectId }),
@@ -203,7 +201,7 @@ export async function DELETE(
     ]);
 
     await recordActivity({
-      workspaceId,
+      projectId,
       actorId: user.id,
       action: "project.deleted",
       targetType: "project",

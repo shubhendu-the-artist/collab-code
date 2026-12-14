@@ -1,4 +1,4 @@
-import type { WorkspaceRole } from "@/types/domain";
+import type { ProjectRole } from "@/types/domain";
 
 export const APP_NAME = "DevSync";
 export const APP_TAGLINE =
@@ -8,23 +8,23 @@ export const APP_VERSION = "0.2.0";
 export const DEFAULT_NVIDIA_MODEL_ID = "nvidia/nemotron-3-ultra-550b-a55b";
 export const DEFAULT_NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1";
 
-export const ROLE_LABELS: Record<WorkspaceRole, string> = {
+export const ROLE_LABELS: Record<ProjectRole, string> = {
   owner: "Owner",
   admin: "Admin",
-  developer: "Developer",
+  editor: "Editor",
   viewer: "Viewer",
 };
 
-export const ROLE_RANK: Record<WorkspaceRole, number> = {
+export const ROLE_RANK: Record<ProjectRole, number> = {
   viewer: 1,
-  developer: 2,
+  editor: 2,
   admin: 3,
   owner: 4,
 };
 
 export function hasRequiredRole(
-  role: WorkspaceRole,
-  minimumRole: WorkspaceRole
+  role: ProjectRole,
+  minimumRole: ProjectRole
 ): boolean {
   return ROLE_RANK[role] >= ROLE_RANK[minimumRole];
 }

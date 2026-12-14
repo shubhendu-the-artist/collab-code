@@ -84,17 +84,13 @@ async function loadTargetFile(
 
 export async function GET(
   _request: Request,
-  {
-    params,
-  }: {
-    params: Promise<{ workspaceId: string; projectId: string; fileId: string }>;
-  }
+  { params }: { params: Promise<{ projectId: string; fileId: string }> }
 ) {
   const { user, errorResponse } = await requireApiUser();
   if (errorResponse) return errorResponse;
 
-  const { workspaceId, projectId, fileId } = await params;
-  const access = await resolveProjectAccess(workspaceId, projectId, user.id);
+  const { projectId, fileId } = await params;
+  const access = await resolveProjectAccess(projectId, user.id);
   if (access.errorResponse) return access.errorResponse;
 
   if (!canReadFiles(access.role)) {
@@ -115,17 +111,13 @@ export async function GET(
 
 export async function PATCH(
   request: Request,
-  {
-    params,
-  }: {
-    params: Promise<{ workspaceId: string; projectId: string; fileId: string }>;
-  }
+  { params }: { params: Promise<{ projectId: string; fileId: string }> }
 ) {
   const { user, errorResponse } = await requireApiUser();
   if (errorResponse) return errorResponse;
 
-  const { workspaceId, projectId, fileId } = await params;
-  const access = await resolveProjectAccess(workspaceId, projectId, user.id);
+  const { projectId, fileId } = await params;
+  const access = await resolveProjectAccess(projectId, user.id);
   if (access.errorResponse) return access.errorResponse;
 
   if (!canManageFiles(access.role)) {
@@ -269,17 +261,13 @@ export async function PATCH(
 
 export async function DELETE(
   request: Request,
-  {
-    params,
-  }: {
-    params: Promise<{ workspaceId: string; projectId: string; fileId: string }>;
-  }
+  { params }: { params: Promise<{ projectId: string; fileId: string }> }
 ) {
   const { user, errorResponse } = await requireApiUser();
   if (errorResponse) return errorResponse;
 
-  const { workspaceId, projectId, fileId } = await params;
-  const access = await resolveProjectAccess(workspaceId, projectId, user.id);
+  const { projectId, fileId } = await params;
+  const access = await resolveProjectAccess(projectId, user.id);
   if (access.errorResponse) return access.errorResponse;
 
   if (!canManageFiles(access.role)) {
@@ -331,7 +319,6 @@ export async function DELETE(
     ]);
 
     await recordActivity({
-      workspaceId,
       projectId: access.project._id,
       actorId: user.id,
       action: file.type === "folder" ? "folder.deleted" : "file.deleted",

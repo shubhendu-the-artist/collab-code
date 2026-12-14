@@ -16,7 +16,6 @@ import type {
 } from "@/types/domain";
 
 export interface UseCollabOptions {
-  workspaceId?: string;
   projectId?: string;
   fileId?: string | null;
   filePath?: string | null;
@@ -27,7 +26,6 @@ export interface UseCollabOptions {
 const EMPTY_COLLABORATORS: CollaboratorPresence[] = [];
 
 export function useCollab({
-  workspaceId,
   projectId,
   fileId,
   filePath,
@@ -57,18 +55,18 @@ export function useCollab({
   const isSourceFile =
     Boolean(filePath) ? !isIgnoredRuntimePath(filePath!) : true;
 
-  // Manage one shared WebSocket connection per (workspaceId, projectId)
+  // Manage one shared WebSocket connection per project.
   React.useEffect(() => {
-    if (!enabled || !workspaceId || !projectId) {
+    if (!enabled || !projectId) {
       socketProviderRef.current?.ws.destroy();
       socketProviderRef.current = null;
       return;
     }
 
     let cancelled = false;
-    const projectKey = `${workspaceId}:${projectId}`;
+    const projectKey = projectId;
 
-    void getCachedCollabToken(workspaceId, projectId)
+    void getCachedCollabToken(projectId)
       .then((info) => {
         if (cancelled) return;
         if (socketProviderRef.current?.key === projectKey) return;
@@ -96,10 +94,10 @@ export function useCollab({
         socketProviderRef.current = null;
       }
     };
-  }, [enabled, workspaceId, projectId]);
+  }, [enabled, projectId]);
 
   React.useEffect(() => {
-    if (!enabled || !workspaceId || !projectId || !fileId || !isSourceFile) {
+    if (!enabled || !projectId || !fileId || !isSourceFile) {
       return;
     }
 
@@ -113,13 +111,13 @@ export function useCollab({
       setConnectionStatus("connecting");
       setError(null);
       try {
-        const info = await getCachedCollabToken(workspaceId, projectId);
+        const info = await getCachedCollabToken(projectId);
         if (cancelled) {
           ydoc.destroy();
           return;
         }
 
-        const projectKey = `${workspaceId}:${projectId}`;
+        const projectKey = projectId;
         if (!socketProviderRef.current || socketProviderRef.current.key !== projectKey) {
           socketProviderRef.current?.ws.destroy();
           socketProviderRef.current = {
@@ -132,16 +130,31 @@ export function useCollab({
           websocketProvider: socketProviderRef.current.ws,
           name: `project:${projectId}:file:${fileId}`,
           document: ydoc,
-          token: info.token,
+          token: async () => (await getCachedCollabToken(projectId)).token,
           flushDelay: 40,
           onStatus: ({ status }) => {
             if (cancelled) return;
             if (status === "connected") {
               setConnectionStatus("connected");
+              setError(null);
             } else if (status === "connecting") {
               setConnectionStatus("connecting");
             } else {
               setConnectionStatus("disconnected");
+            }
+          },
+          onAuthenticationFailed: ({ reason }) => {
+            if (cancelled) return;
+            setError(`Collaboration authentication failed: ${reason}`);
+          },
+          onClose: ({ event }) => {
+            if (cancelled) return;
+            if (event.reason) {
+              setError(`Collaboration connection closed: ${event.reason}`);
+            } else if (event.code !== 1000) {
+              setError(
+                `Collaboration connection closed unexpectedly (code ${event.code})`
+              );
             }
           },
           onSynced: ({ state }) => {
@@ -199,6 +212,7 @@ export function useCollab({
           });
         }
 
+        provider.attach();
         activeProvider = provider;
         providerRef.current = provider;
       } catch (connectError) {
@@ -225,7 +239,7 @@ export function useCollab({
       setIsSynced(false);
       setCollaborators([]);
     };
-  }, [enabled, workspaceId, projectId, fileId, filePath, isSourceFile]);
+  }, [enabled, projectId, fileId, filePath, isSourceFile]);
 
   const bindMonaco = React.useCallback(
     async (
@@ -260,7 +274,7 @@ export function useCollab({
     []
   );
 
-  const active = Boolean(enabled && workspaceId && projectId && fileId && isSourceFile);
+  const active = Boolean(enabled && projectId && fileId && isSourceFile);
 
   return {
     connectionStatus: active ? connectionStatus : "offline",

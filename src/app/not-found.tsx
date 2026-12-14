@@ -10,7 +10,7 @@ export default function NotFound() {
         <EmptyState
           icon={FileQuestion}
           title="Page not found"
-          description="The workspace or project route you requested does not exist or has moved."
+          description="The project route you requested does not exist or has moved."
           action={
             <Button asChild size="sm">
               <Link href="/">Return to Dashboard</Link>

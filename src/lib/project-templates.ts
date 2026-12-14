@@ -554,7 +554,7 @@ export default nextConfig;
 ${isTs ? 'import type { ReactNode } from "react";\n' : ""}
 export const metadata = {
   title: "${projectName.replace(/"/g, '\\"')}",
-  description: "Generated with DevSync WebContainer workspace",
+  description: "Generated with the DevSync WebContainer runtime",
 };
 
 export default function RootLayout({ children }${isTs ? ": { children: ReactNode }" : ""}) {

@@ -21,6 +21,7 @@ export function pickAvatarColor(seed: string): string {
 
 export interface IUser extends Document {
   name: string;
+  username: string;
   email: string;
   passwordHash: string;
   avatarColor: string;
@@ -37,6 +38,17 @@ const userSchema = new Schema<IUser>(
       trim: true,
       minlength: 2,
       maxlength: 60,
+    },
+    username: {
+      type: String,
+      required: true,
+      lowercase: true,
+      trim: true,
+      minlength: 3,
+      maxlength: 30,
+      match: /^[a-z0-9_-]+$/,
+      unique: true,
+      index: true,
     },
     email: {
       type: String,

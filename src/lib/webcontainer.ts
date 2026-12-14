@@ -135,7 +135,7 @@ export async function bootWebContainer(
         error.message === "Only a single WebContainer instance can be booted"
       ) {
         throw new Error(
-          "A previous WebContainer runtime is still active. Reload this workspace and run the project again."
+          "A previous WebContainer runtime is still active. Reload this project and run it again."
         );
       }
       throw error;

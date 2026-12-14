@@ -9,7 +9,7 @@ interface LoadingStateProps {
 }
 
 export function LoadingState({
-  label = "Loading workspace...",
+  label = "Loading project...",
   className,
 }: LoadingStateProps) {
   return (

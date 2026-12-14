@@ -3,7 +3,7 @@ import type mongoose from "mongoose";
 import { z } from "zod";
 import { connectToDatabase } from "@/lib/db";
 import { decodeDateCursor, parsePaginationParams } from "@/lib/pagination";
-import { canReadProject } from "@/lib/rbac";
+import { canReadProject, canWriteProject } from "@/lib/rbac";
 import { publishProjectEvent } from "@/lib/redis";
 import { resolveProjectAccess } from "@/lib/server-context";
 import { requireApiUser } from "@/lib/session";
@@ -41,13 +41,13 @@ interface LeanPopulatedMessage {
 
 export async function GET(
   request: Request,
-  { params }: { params: Promise<{ workspaceId: string; projectId: string }> }
+  { params }: { params: Promise<{ projectId: string }> }
 ) {
   const { user, errorResponse } = await requireApiUser();
   if (errorResponse) return errorResponse;
 
-  const { workspaceId, projectId } = await params;
-  const access = await resolveProjectAccess(workspaceId, projectId, user.id);
+  const { projectId } = await params;
+  const access = await resolveProjectAccess(projectId, user.id);
   if (access.errorResponse) return access.errorResponse;
 
   if (!canReadProject(access.role)) {
@@ -118,14 +118,20 @@ export async function GET(
 
 export async function POST(
   request: Request,
-  { params }: { params: Promise<{ workspaceId: string; projectId: string }> }
+  { params }: { params: Promise<{ projectId: string }> }
 ) {
   const { user, errorResponse } = await requireApiUser();
   if (errorResponse) return errorResponse;
 
-  const { workspaceId, projectId } = await params;
-  const access = await resolveProjectAccess(workspaceId, projectId, user.id);
+  const { projectId } = await params;
+  const access = await resolveProjectAccess(projectId, user.id);
   if (access.errorResponse) return access.errorResponse;
+  if (!canWriteProject(access.role)) {
+    return NextResponse.json(
+      { error: "Insufficient permissions to send project messages" },
+      { status: 403 }
+    );
+  }
 
   let body: unknown;
   try {
@@ -145,7 +151,6 @@ export async function POST(
   try {
     await connectToDatabase();
     const created = await MessageModel.create({
-      workspaceId: access.workspace._id,
       projectId: access.project._id,
       senderId: user.id,
       content: parsed.data.content,

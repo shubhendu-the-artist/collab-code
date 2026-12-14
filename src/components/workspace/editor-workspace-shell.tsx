@@ -56,7 +56,6 @@ import type {
 
 interface EditorWorkspaceShellProps {
   currentUser?: SessionUser | null;
-  workspaceId?: string;
   projectId?: string;
   projectName?: string;
   collaborators?: CollaboratorPresence[];
@@ -66,7 +65,6 @@ interface EditorWorkspaceShellProps {
 
 export function EditorWorkspaceShell({
   currentUser,
-  workspaceId,
   projectId,
   projectName,
   collaborators = [],
@@ -109,9 +107,8 @@ export function EditorWorkspaceShell({
   );
 
   const { connected: socketConnected, sendChatMessage } = useProjectSocket({
-    workspaceId,
     projectId,
-    enabled: Boolean(workspaceId && projectId),
+    enabled: Boolean(projectId),
     onChatMessage: React.useCallback((message: ChatMessageItem) => {
       setChatMessages((current) =>
         current.some((item) => item.id === message.id)
@@ -122,12 +119,12 @@ export function EditorWorkspaceShell({
   });
 
   React.useEffect(() => {
-    if (!workspaceId || !projectId) {
+    if (!projectId) {
       return;
     }
     let cancelled = false;
     void fetch(
-      `/api/workspaces/${encodeURIComponent(workspaceId)}/projects/${encodeURIComponent(projectId)}/messages?limit=50`
+      `/api/projects/${encodeURIComponent(projectId)}/messages?limit=50`
     )
       .then((res) => (res.ok ? res.json() : null))
       .then((body: { messages?: ChatMessageItem[] } | null) => {
@@ -150,12 +147,12 @@ export function EditorWorkspaceShell({
       cancelled = true;
       setChatMessages([]);
     };
-  }, [projectId, workspaceId]);
+  }, [projectId]);
 
   const handleChatSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     const content = chatDraft.trim();
-    if (!content || chatSending || !workspaceId || !projectId) return;
+    if (!content || chatSending || !projectId) return;
     setChatSending(true);
     setChatError(null);
     try {
@@ -223,7 +220,6 @@ export function EditorWorkspaceShell({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          workspaceId,
           projectId,
           activeFilePath: activeFilePath ?? undefined,
           messages,
@@ -299,7 +295,7 @@ export function EditorWorkspaceShell({
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-background text-foreground">
       {/* Top IDE Bar */}
-      <header className="grid h-12 shrink-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3 border-b border-border bg-card px-3">
+      <header className="grid h-10 shrink-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3 border-b border-border bg-card px-3">
         <div className="flex items-center gap-2 min-w-0">
           <Tooltip>
             <TooltipTrigger asChild>
@@ -409,13 +405,13 @@ export function EditorWorkspaceShell({
               <Button
                 variant="ghost"
                 size="icon-sm"
-                aria-label="Workspace Settings"
+                aria-label="Editor Settings"
                 onClick={() => setSettingsOpen(true)}
               >
                 <Settings className="size-4" />
               </Button>
             </TooltipTrigger>
-            <TooltipContent>Workspace Settings</TooltipContent>
+            <TooltipContent>Editor Settings</TooltipContent>
           </Tooltip>
         </div>
       </header>
@@ -452,7 +448,7 @@ export function EditorWorkspaceShell({
                 <div className="flex items-center justify-between border-b border-border px-3 py-1.5 text-[11px] text-muted-foreground">
                   <span>Project channel</span>
                   <span>
-                    {!workspaceId || !projectId
+                    {!projectId
                       ? "No project"
                       : socketConnected
                         ? "Live (Socket.IO)"
@@ -501,13 +497,13 @@ export function EditorWorkspaceShell({
                       compact
                       icon={MessageSquare}
                       title={
-                        workspaceId && projectId
+                        projectId
                           ? "No messages yet"
                           : "No chat session active"
                       }
                       description={
-                        workspaceId && projectId
-                          ? "Start the conversation with your workspace collaborators."
+                        projectId
+                          ? "Start the conversation with your project collaborators."
                           : "Open a project to message collaborators in real time."
                       }
                     />
@@ -521,9 +517,9 @@ export function EditorWorkspaceShell({
                     <Input
                       value={chatDraft}
                       onChange={(event) => setChatDraft(event.target.value)}
-                      disabled={chatSending || !workspaceId || !projectId}
+                      disabled={chatSending || !projectId}
                       placeholder={
-                        workspaceId && projectId
+                        projectId
                           ? "Message project channel..."
                           : "Open a project to chat..."
                       }
@@ -535,7 +531,6 @@ export function EditorWorkspaceShell({
                       disabled={
                         chatSending ||
                         !chatDraft.trim() ||
-                        !workspaceId ||
                         !projectId
                       }
                       aria-label="Send message"
@@ -601,12 +596,12 @@ export function EditorWorkspaceShell({
                       value={aiPromptDraft}
                       onChange={(event) => setAiPromptDraft(event.target.value)}
                       placeholder={
-                        workspaceId && projectId
+                        projectId
                           ? "Ask Nemotron to inspect or edit project files..."
                           : "Open a project to use the AI agent..."
                       }
                       className="h-8 text-xs"
-                      disabled={aiLoading || !workspaceId || !projectId}
+                      disabled={aiLoading || !projectId}
                     />
                     <Button
                       type="submit"
@@ -615,7 +610,6 @@ export function EditorWorkspaceShell({
                       disabled={
                         aiLoading ||
                         !aiPromptDraft.trim() ||
-                        !workspaceId ||
                         !projectId
                       }
                     >
@@ -633,9 +627,8 @@ export function EditorWorkspaceShell({
         ) : null}
 
         <ProjectWorkbench
-          key={`${workspaceId ?? ""}:${projectId ?? ""}`}
+          key={projectId ?? ""}
           currentUser={currentUser}
-          workspaceId={workspaceId}
           projectId={projectId}
           onSaveStatusChange={handleSaveStatusChange}
           onProjectNameChange={handleProjectNameChange}
@@ -648,7 +641,7 @@ export function EditorWorkspaceShell({
       <Dialog open={settingsOpen} onOpenChange={setSettingsOpen}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Workspace &amp; Editor Settings</DialogTitle>
+            <DialogTitle>Editor Settings</DialogTitle>
             <DialogDescription>
               Manage workbench layout and inspect planned real-time endpoint
               configuration.

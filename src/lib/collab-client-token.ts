@@ -26,10 +26,9 @@ function decodeTokenExpMs(token: string): number {
 }
 
 export async function getCachedCollabToken(
-  workspaceId: string,
   projectId: string
 ): Promise<CollabTokenInfo> {
-  const key = `${workspaceId}:${projectId}`;
+  const key = projectId;
   const cached = tokenCache.get(key);
   if (cached && cached.expiresAtMs - Date.now() > 120_000) {
     return cached;
@@ -42,10 +41,19 @@ export async function getCachedCollabToken(
     const res = await fetch("/api/collab/token", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ workspaceId, projectId }),
+      body: JSON.stringify({ projectId }),
     });
     if (!res.ok) {
-      throw new Error("Failed to obtain collaboration token");
+      let message = `Failed to obtain collaboration token (${res.status})`;
+      try {
+        const body = (await res.json()) as { error?: unknown };
+        if (typeof body.error === "string" && body.error.length > 0) {
+          message = body.error;
+        }
+      } catch {
+        // Keep the status-based message when the response is not JSON.
+      }
+      throw new Error(message);
     }
     const data = (await res.json()) as {
       token: string;
@@ -76,6 +84,6 @@ export async function getCachedCollabToken(
   }
 }
 
-export function invalidateCollabToken(workspaceId: string, projectId: string) {
-  tokenCache.delete(`${workspaceId}:${projectId}`);
+export function invalidateCollabToken(projectId: string) {
+  tokenCache.delete(projectId);
 }

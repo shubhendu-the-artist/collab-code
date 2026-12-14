@@ -40,12 +40,19 @@ export async function POST(request: Request) {
     );
   }
 
-  const { name, email, password } = parsed.data;
+  const { name, username, email, password } = parsed.data;
 
   const existing = await UserModel.findOne({ email }).select("_id").lean();
   if (existing) {
     return NextResponse.json(
       { error: "An account with this email already exists" },
+      { status: 409 }
+    );
+  }
+  const existingUsername = await UserModel.findOne({ username }).select("_id").lean();
+  if (existingUsername) {
+    return NextResponse.json(
+      { error: "That username is already taken" },
       { status: 409 }
     );
   }
@@ -56,6 +63,7 @@ export async function POST(request: Request) {
   try {
     const created = await UserModel.create({
       name,
+      username,
       email,
       passwordHash,
       avatarColor,

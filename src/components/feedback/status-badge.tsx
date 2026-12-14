@@ -12,7 +12,7 @@ import { ROLE_LABELS } from "@/lib/constants";
 import type {
   ConnectionStatus,
   SaveStatus,
-  WorkspaceRole,
+  ProjectRole,
 } from "@/types/domain";
 
 export function SaveStatusBadge({ status }: { status: SaveStatus }) {
@@ -79,7 +79,7 @@ export function ConnectionStatusBadge({
   }
 }
 
-export function RoleBadge({ role }: { role: WorkspaceRole }) {
+export function RoleBadge({ role }: { role: ProjectRole }) {
   const variant =
     role === "owner"
       ? "default"

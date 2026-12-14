@@ -7,6 +7,7 @@
     "collab": "tsx server/hocuspocus.ts",
     "socket": "tsx server/socket.ts",
     "worker": "tsx server/worker.ts",
+    "migrate:projects": "tsx scripts/migrate-workspaces-to-projects.ts",
     "benchmark": "tsx scripts/benchmark.ts",
     "build": "next build",
     "start": "next start",

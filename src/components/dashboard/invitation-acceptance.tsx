@@ -12,13 +12,12 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import type { WorkspaceRole } from "@/types/domain";
+import type { ProjectRole } from "@/types/domain";
 
 interface InvitationDetails {
-  workspace: { id: string; name: string; slug: string } | null;
-  scope: string;
+  projects: Array<{ id: string; name: string; slug: string }>;
   email: string;
-  role: WorkspaceRole;
+  role: ProjectRole;
   invitedBy: { name: string; email: string } | null;
   expiresAt: string;
 }
@@ -97,7 +96,7 @@ export function InvitationAcceptance({
     <main className="flex min-h-screen items-center justify-center bg-background p-4">
       <Card className="w-full max-w-md">
         <CardHeader className="items-center text-center">
-          <DevSyncBrand subtitle="Workspace invitation" />
+          <DevSyncBrand subtitle="Project invitation" />
           <div className="mt-4 flex size-11 items-center justify-center rounded-full border border-primary/30 bg-primary/10 text-primary">
             {invitation ? (
               <Users className="size-5" />
@@ -109,12 +108,12 @@ export function InvitationAcceptance({
             {loading
               ? "Checking invitation..."
               : invitation
-                ? `Join ${invitation.workspace?.name ?? "workspace"}`
+                ? `Join ${invitation.projects.map((project) => project.name).join(", ")}`
                 : "Invitation unavailable"}
           </CardTitle>
           <CardDescription>
             {invitation
-              ? `You were invited as ${invitation.role} for ${invitation.email}.`
+              ? `You were invited as ${invitation.role} to the listed project${invitation.projects.length === 1 ? "" : "s"}.`
               : "The invitation may be expired, revoked, or invalid."}
           </CardDescription>
         </CardHeader>
