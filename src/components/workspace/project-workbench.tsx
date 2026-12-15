@@ -1817,9 +1817,9 @@ export function ProjectWorkbench({
               tabs.map((tab) => (
               <div
                 key={tab.id}
-                className={`inline-flex h-full shrink-0 items-center gap-1.5 border border-b-0 px-2 text-xs ${
+                className={`inline-flex h-full shrink-0 items-center gap-1.5 border border-b-0 px-2.5 text-xs transition-colors ${
                   activeFileId === tab.id
-                    ? "border-border bg-background text-foreground"
+                    ? "border-border border-t-2 border-t-sky-400 bg-background text-foreground"
                     : "border-transparent text-muted-foreground hover:bg-accent/50"
                 }`}
               >
@@ -1916,6 +1916,7 @@ export function ProjectWorkbench({
               <Button
                 variant="outline"
                 size="sm"
+                className="border-sky-400/30 text-sky-300 hover:bg-sky-500/15"
                 onClick={() => void handleInstallDependencies()}
                 title="Install dependencies in this browser runtime"
               >
@@ -1926,6 +1927,7 @@ export function ProjectWorkbench({
               <Button
                 variant="outline"
                 size="sm"
+                className="border-rose-400/30 text-rose-300 hover:bg-rose-500/15"
                 onClick={stopServer}
                 title="Stop development server"
               >
@@ -1935,6 +1937,7 @@ export function ProjectWorkbench({
             <Button
               variant="default"
               size="sm"
+              className="bg-emerald-500 text-slate-950 font-semibold hover:bg-emerald-400 shadow-sm shadow-emerald-500/20"
               onClick={() => void handleRunProject()}
               disabled={
                 loading ||

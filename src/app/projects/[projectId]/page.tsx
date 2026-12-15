@@ -27,7 +27,7 @@ export default function ProjectPage({
   params: Promise<{ projectId: string }>;
 }) {
   return (
-    <Suspense fallback={<LoadingState label="Authenticating project..." />}>
+    <Suspense fallback={<LoadingState fullScreen label="Launching project IDE..." />}>
       <ProjectContainer params={params} />
     </Suspense>
   );

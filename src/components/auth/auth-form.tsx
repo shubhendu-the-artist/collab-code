@@ -7,6 +7,7 @@ import { signIn } from "next-auth/react";
 import { AlertCircle, ArrowRight, Loader2, Lock, Mail, User } from "lucide-react";
 import { DevSyncBrand } from "@/components/layout/devsync-brand";
 import { Button } from "@/components/ui/button";
+import { FadeIn } from "@/components/ui/motion";
 import {
   Card,
   CardContent,
@@ -120,13 +121,14 @@ export function AuthForm({ mode, callbackUrl }: AuthFormProps) {
   }
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-background p-4">
-      <div className="w-full max-w-md space-y-6">
+    <div className="flex min-h-screen flex-col items-center justify-center bg-background bg-ide-mesh bg-grid-subtle p-4">
+      <FadeIn className="w-full max-w-md space-y-6">
         <div className="flex justify-center">
           <DevSyncBrand subtitle="Collaborative AI IDE" />
         </div>
 
-        <Card>
+        <Card className="overflow-hidden border-white/10 bg-card/90 shadow-2xl shadow-sky-950/30 backdrop-blur-md">
+          <div className="h-1 w-full bg-gradient-to-r from-sky-400 via-violet-400 to-emerald-400" />
           <CardHeader>
             <CardTitle className="text-base">
               {isRegister ? "Create your DevSync account" : "Sign in to DevSync"}
@@ -253,7 +255,7 @@ export function AuthForm({ mode, callbackUrl }: AuthFormProps) {
             <CardFooter className="flex flex-col gap-3">
               <Button
                 type="submit"
-                className="w-full"
+                className="w-full bg-gradient-to-r from-sky-400 to-indigo-400 text-slate-950 font-semibold hover:from-sky-300 hover:to-indigo-300 shadow-md shadow-sky-500/15"
                 disabled={submitting}
               >
                 {submitting ? (
@@ -303,7 +305,7 @@ export function AuthForm({ mode, callbackUrl }: AuthFormProps) {
             </CardFooter>
           </form>
         </Card>
-      </div>
+      </FadeIn>
     </div>
   );
 }

@@ -93,11 +93,12 @@ export function InvitationAcceptance({
     invitation?.email.toLowerCase() === userEmail.toLowerCase();
 
   return (
-    <main className="flex min-h-screen items-center justify-center bg-background p-4">
-      <Card className="w-full max-w-md">
+    <main className="flex min-h-screen items-center justify-center bg-background bg-ide-mesh bg-grid-subtle p-4">
+      <Card className="w-full max-w-md overflow-hidden border-white/10 bg-card/90 shadow-2xl backdrop-blur-md">
+        <div className="h-1 w-full bg-gradient-to-r from-emerald-400 via-sky-400 to-violet-400" />
         <CardHeader className="items-center text-center">
           <DevSyncBrand subtitle="Project invitation" />
-          <div className="mt-4 flex size-11 items-center justify-center rounded-full border border-primary/30 bg-primary/10 text-primary">
+          <div className="mt-4 flex size-12 items-center justify-center rounded-xl border border-violet-400/30 bg-gradient-to-br from-violet-500/20 to-sky-500/20 text-violet-300">
             {invitation ? (
               <Users className="size-5" />
             ) : (

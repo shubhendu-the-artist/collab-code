@@ -20,20 +20,25 @@ export function DevSyncBrand({
     <Link
       href={href}
       className={cn(
-        "inline-flex items-center gap-2.5 text-foreground hover:opacity-90 transition-opacity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-md",
+        "group inline-flex items-center gap-2.5 text-foreground transition-opacity hover:opacity-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-md",
         className
       )}
     >
       <span
         className={cn(
-          "flex items-center justify-center rounded-md border border-primary/30 bg-primary/15 text-primary",
+          "flex items-center justify-center rounded-lg border border-sky-400/30 bg-gradient-to-br from-sky-500/20 via-violet-500/20 to-emerald-500/20 text-sky-300 shadow-xs transition-transform group-hover:scale-105",
           compact ? "size-7" : "size-8"
         )}
       >
         <Code2 className={compact ? "size-4" : "size-4.5"} />
       </span>
       <span className="flex flex-col leading-none">
-        <span className={cn("font-semibold tracking-tight", compact ? "text-sm" : "text-base")}>
+        <span
+          className={cn(
+            "gradient-text-brand font-bold tracking-tight",
+            compact ? "text-sm" : "text-base"
+          )}
+        >
           {APP_NAME}
         </span>
         {subtitle ? (

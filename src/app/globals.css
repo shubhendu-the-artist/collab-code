@@ -3,28 +3,28 @@
 @custom-variant dark (&:is(.dark *));
 
 :root {
-  --background: #090b10;
-  --foreground: #e6edf3;
-  --card: #0f131a;
-  --card-foreground: #e6edf3;
-  --popover: #121821;
-  --popover-foreground: #e6edf3;
+  --background: #070b14;
+  --foreground: #f1f5f9;
+  --card: #0e1525;
+  --card-foreground: #f1f5f9;
+  --popover: #0b1120;
+  --popover-foreground: #f1f5f9;
   --primary: #38bdf8;
-  --primary-foreground: #07131d;
-  --secondary: #161d27;
-  --secondary-foreground: #d1d9e0;
-  --muted: #141a23;
-  --muted-foreground: #8b949e;
-  --accent: #1b2432;
-  --accent-foreground: #f0f6fc;
-  --destructive: #f85149;
+  --primary-foreground: #051e34;
+  --secondary: #162036;
+  --secondary-foreground: #e2e8f0;
+  --muted: #131c30;
+  --muted-foreground: #94a3b8;
+  --accent: #1c2842;
+  --accent-foreground: #f8fafc;
+  --destructive: #f43f5e;
   --destructive-foreground: #ffffff;
-  --success: #3fb950;
-  --warning: #d29922;
-  --border: #212936;
-  --input: #1e2633;
+  --success: #34d399;
+  --warning: #fbbf24;
+  --border: #1e293b;
+  --input: #243247;
   --ring: #38bdf8;
-  --radius: 0.5rem;
+  --radius: 0.625rem;
 }
 
 @theme inline {
@@ -71,6 +71,8 @@ body {
 body {
   font-family: var(--font-sans);
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 code,
@@ -78,6 +80,27 @@ pre,
 kbd,
 .font-mono {
   font-family: var(--font-mono);
+}
+
+.bg-ide-mesh {
+  background-image:
+    radial-gradient(ellipse 65% 45% at 12% -8%, rgba(56, 189, 248, 0.14), transparent 60%),
+    radial-gradient(ellipse 55% 42% at 88% -4%, rgba(167, 139, 250, 0.13), transparent 60%),
+    radial-gradient(ellipse 45% 35% at 50% 105%, rgba(45, 212, 191, 0.08), transparent 65%);
+}
+
+.bg-grid-subtle {
+  background-image:
+    linear-gradient(to right, rgba(148, 163, 184, 0.05) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.05) 1px, transparent 1px);
+  background-size: 28px 28px;
+}
+
+.gradient-text-brand {
+  background: linear-gradient(120deg, #f8fafc 0%, #38bdf8 45%, #a78bfa 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
 }
 
 /* Subtle IDE-grade scrollbars */
@@ -91,7 +114,7 @@ kbd,
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #242d3b;
+  background: #233044;
   border-radius: 9999px;
 }
 

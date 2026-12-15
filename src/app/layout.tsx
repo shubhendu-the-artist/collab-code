@@ -1,6 +1,8 @@
 import type { Metadata } from "next";
 import "./globals.css";
 import { APP_NAME, APP_TAGLINE } from "@/lib/constants";
+import { StartupSplash } from "@/components/layout/startup-splash";
+import { MotionProvider } from "@/components/ui/motion";
 import { TooltipProvider } from "@/components/ui/tooltip";
 
 export const metadata: Metadata = {
@@ -18,7 +20,10 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
         className="min-h-full bg-background text-foreground flex flex-col selection:bg-primary/25 selection:text-foreground"
         suppressHydrationWarning
       >
-        <TooltipProvider delayDuration={250}>{children}</TooltipProvider>
+        <MotionProvider>
+          <StartupSplash />
+          <TooltipProvider delayDuration={250}>{children}</TooltipProvider>
+        </MotionProvider>
       </body>
     </html>
   );

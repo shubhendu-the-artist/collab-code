@@ -25,6 +25,7 @@ export interface IUser extends Document {
   email: string;
   passwordHash: string;
   avatarColor: string;
+  avatar: string | null;
   lastActiveAt: Date;
   createdAt: Date;
   updatedAt: Date;
@@ -67,6 +68,10 @@ const userSchema = new Schema<IUser>(
       type: String,
       required: true,
       default: "#38bdf8",
+    },
+    avatar: {
+      type: String,
+      default: null,
     },
     lastActiveAt: {
       type: Date,

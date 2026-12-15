@@ -32,7 +32,9 @@ async function DashboardContainer() {
 
 export default function HomePage() {
   return (
-    <Suspense fallback={<LoadingState label="Loading DevSync dashboard..." />}>
+    <Suspense
+      fallback={<LoadingState fullScreen label="Loading DevSync dashboard..." />}
+    >
       <DashboardContainer />
     </Suspense>
   );

@@ -17,6 +17,7 @@ export const authConfig: NextAuthConfig = {
         token.name = user.name;
         token.email = user.email;
         token.avatarColor = user.avatarColor ?? "#38bdf8";
+        token.avatar = (user as { avatar?: string | null }).avatar ?? null;
       }
       return token;
     },
@@ -27,6 +28,8 @@ export const authConfig: NextAuthConfig = {
         session.user.email = token.email ?? session.user.email ?? "";
         session.user.avatarColor =
           typeof token.avatarColor === "string" ? token.avatarColor : "#38bdf8";
+        (session.user as { avatar?: string | null }).avatar =
+          typeof token.avatar === "string" ? token.avatar : null;
       }
       return session;
     },

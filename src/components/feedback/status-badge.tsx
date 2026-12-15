@@ -80,12 +80,18 @@ export function ConnectionStatusBadge({
 }
 
 export function RoleBadge({ role }: { role: ProjectRole }) {
-  const variant =
+  const styleClass =
     role === "owner"
-      ? "default"
+      ? "border-violet-400/35 bg-violet-500/15 text-violet-300"
       : role === "admin"
-      ? "secondary"
-      : "outline";
+        ? "border-sky-400/35 bg-sky-500/15 text-sky-300"
+        : role === "editor"
+          ? "border-emerald-400/35 bg-emerald-500/15 text-emerald-300"
+          : "border-slate-500/30 bg-slate-500/10 text-slate-300";
 
-  return <Badge variant={variant}>{ROLE_LABELS[role]}</Badge>;
+  return (
+    <Badge variant="outline" className={styleClass}>
+      {ROLE_LABELS[role]}
+    </Badge>
+  );
 }

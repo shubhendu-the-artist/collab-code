@@ -3,21 +3,25 @@
 import * as React from "react";
 import Link from "next/link";
 import {
+  Database,
   FolderGit2,
   FolderPlus,
   Loader2,
   LogIn,
-  LogOut,
   Pencil,
   Plus,
+  Radio,
+  Search,
+  ShieldCheck,
+  Sparkles,
   Trash2,
   UserPlus,
   Users,
   X,
 } from "lucide-react";
-import { signOutAction } from "@/app/actions/auth";
 import { DevSyncBrand } from "@/components/layout/devsync-brand";
 import { EmptyState } from "@/components/feedback/empty-state";
+import { ProfileDialog } from "@/components/profile/profile-dialog";
 import { RoleBadge } from "@/components/feedback/status-badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -35,6 +39,11 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import {
+  FadeIn,
+  StaggerGrid,
+  StaggerItem,
+} from "@/components/ui/motion";
 import { getTemplateMetadata, PROJECT_TEMPLATES } from "@/lib/project-template-metadata";
 import type {
   HealthStatusPayload,
@@ -136,6 +145,8 @@ export function DashboardShell({
   const [collaboratorError, setCollaboratorError] = React.useState<string | null>(
     null
   );
+  const [profileDialogOpen, setProfileDialogOpen] = React.useState(false);
+  const [searchQuery, setSearchQuery] = React.useState("");
 
   const loadProjects = React.useCallback(async () => {
     if (!currentUser) return;
@@ -147,12 +158,12 @@ export function DashboardShell({
       do {
         const query = new URLSearchParams({ limit: "100" });
         if (cursor) query.set("cursor", cursor);
-        const page = await apiRequest<{
+        const result = await apiRequest<{
           projects: DashboardProject[];
           pagination: { hasMore: boolean; nextCursor: string | null };
         }>(`/api/projects?${query.toString()}`);
-        allProjects.push(...page.projects);
-        cursor = page.pagination.hasMore ? page.pagination.nextCursor : null;
+        allProjects.push(...result.projects);
+        cursor = result.pagination?.hasMore ? result.pagination.nextCursor : null;
       } while (cursor);
       setProjects(allProjects);
     } catch (loadError) {
@@ -337,26 +348,97 @@ export function DashboardShell({
   const currentTemplate = getTemplateMetadata(projectForm.template);
   const canInviteAsAdmin = collaboratorProject?.role === "owner";
 
+  const filteredProjects = React.useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return projects;
+    return projects.filter(
+      (project) =>
+        project.name.toLowerCase().includes(q) ||
+        (project.description ?? "").toLowerCase().includes(q) ||
+        getTemplateMetadata(project.template ?? "static-html")
+          .name.toLowerCase()
+          .includes(q)
+    );
+  }, [projects, searchQuery]);
+
+function getTemplateTheme(framework?: string) {
+  switch (framework) {
+    case "react":
+      return {
+        stripe: "from-sky-400 to-cyan-400",
+        badge: "border-sky-400/30 bg-sky-500/10 text-sky-300",
+      };
+    case "vue":
+      return {
+        stripe: "from-emerald-400 to-teal-400",
+        badge: "border-emerald-400/30 bg-emerald-500/10 text-emerald-300",
+      };
+    case "nextjs":
+      return {
+        stripe: "from-violet-400 to-indigo-400",
+        badge: "border-violet-400/30 bg-violet-500/10 text-violet-300",
+      };
+    case "express":
+      return {
+        stripe: "from-rose-400 to-orange-400",
+        badge: "border-rose-400/30 bg-rose-500/10 text-rose-300",
+      };
+    default:
+      return {
+        stripe: "from-amber-400 to-yellow-400",
+        badge: "border-amber-400/30 bg-amber-500/10 text-amber-300",
+      };
+  }
+}
+
   return (
-    <main className="min-h-screen bg-background text-foreground">
-      <header className="border-b border-border bg-card">
+    <main className="min-h-screen bg-background bg-ide-mesh bg-grid-subtle text-foreground">
+      <header className="sticky top-0 z-30 border-b border-white/[0.08] bg-card/80 backdrop-blur-md">
         <div className="mx-auto flex h-16 max-w-7xl items-center justify-between px-4 sm:px-6">
           <DevSyncBrand subtitle="Independent collaborative projects" />
           <div className="flex items-center gap-3">
             {currentUser ? (
-              <>
-                <span className="hidden text-sm text-muted-foreground sm:inline">
-                  {currentUser.name}
-                </span>
-                <form action={signOutAction}>
-                  <Button variant="ghost" size="sm" type="submit" aria-label="Sign out">
-                    <LogOut className="size-4" />
-                    <span className="hidden sm:inline">Sign out</span>
-                  </Button>
-                </form>
-              </>
+              <div className="relative flex items-center gap-2">
+                <button
+                  onClick={() => setProfileDialogOpen(true)}
+                  className="flex items-center gap-2 rounded-full border border-white/10 bg-secondary/70 py-1 pr-3 pl-1.5 text-foreground transition-all hover:border-sky-400/40 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  aria-label="Open profile"
+                >
+                  {currentUser.avatar ? (
+                    <img
+                      src={currentUser.avatar}
+                      alt="Avatar"
+                      className="size-7 rounded-full border border-sky-400/40 object-cover"
+                    />
+                  ) : (
+                    <div
+                      className="flex size-7 items-center justify-center rounded-full bg-primary text-xs font-semibold text-primary-foreground"
+                      style={{
+                        backgroundColor: currentUser.avatarColor,
+                        color: "#051e34",
+                      }}
+                    >
+                      {currentUser.name.charAt(0).toUpperCase()}
+                    </div>
+                  )}
+                  <span className="hidden text-sm font-medium sm:inline">
+                    {currentUser.name}
+                  </span>
+                </button>
+                <ProfileDialog
+                  open={profileDialogOpen}
+                  onOpenChange={setProfileDialogOpen}
+                  user={{
+                    id: currentUser.id,
+                    name: currentUser.name,
+                    email: currentUser.email,
+                    avatar: currentUser.avatar,
+                    avatarColor: currentUser.avatarColor,
+                  }}
+                />
+              </div>
             ) : (
-              <Button asChild size="sm">
+              <Button asChild size="sm" className="bg-gradient-to-r from-sky-400 to-indigo-400 text-slate-950 font-semibold hover:from-sky-300 hover:to-indigo-300">
                 <Link href="/login">
                   <LogIn className="size-4" />
                   Sign in
@@ -368,32 +450,71 @@ export function DashboardShell({
       </header>
 
       <div className="mx-auto max-w-7xl space-y-8 px-4 py-8 sm:px-6">
-        <section className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
-          <div>
-            <p className="text-xs font-medium uppercase tracking-[0.18em] text-primary">
-              DevSync projects
-            </p>
-            <h1 className="mt-2 text-3xl font-semibold tracking-tight">
-              Your projects
-            </h1>
-            <p className="mt-2 max-w-2xl text-sm text-muted-foreground">
-              Each project has independent files, chat, AI context, runtime, members, and permissions.
-            </p>
+        <FadeIn className="relative overflow-hidden rounded-2xl border border-white/[0.08] bg-card/75 p-6 shadow-xl shadow-black/20 backdrop-blur-md sm:p-7">
+          <div className="pointer-events-none absolute inset-x-0 top-0 h-0.5 bg-gradient-to-r from-sky-400 via-violet-400 to-emerald-400" />
+          <div className="flex flex-col justify-between gap-5 sm:flex-row sm:items-end">
+            <div>
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-violet-400/30 bg-violet-500/10 px-2.5 py-0.5 text-[11px] font-medium text-violet-300">
+                <Sparkles className="size-3" />
+                Cloud IDE · Real-Time Sync · Nemotron AI
+              </span>
+              <h1 className="mt-3 gradient-text-brand text-3xl font-bold tracking-tight sm:text-4xl">
+                Your projects
+              </h1>
+              <p className="mt-2 max-w-2xl text-sm text-muted-foreground">
+                Each project runs with isolated files, live WebContainer previews, multiplayer Yjs editing, team chat, and AI context.
+              </p>
+            </div>
+            {currentUser ? (
+              <div className="flex flex-wrap items-center gap-2.5">
+                <div className="relative w-full sm:w-64">
+                  <Search className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    value={searchQuery}
+                    onChange={(event) => setSearchQuery(event.target.value)}
+                    placeholder="Filter projects..."
+                    aria-label="Filter projects"
+                    className="h-9 bg-background/70 pl-8 text-xs"
+                  />
+                </div>
+                <Button
+                  onClick={() => openProjectDialog()}
+                  className="bg-gradient-to-r from-sky-400 via-cyan-400 to-indigo-400 text-slate-950 font-semibold shadow-md shadow-sky-500/20 hover:opacity-95"
+                >
+                  <Plus className="size-4" />
+                  New project
+                </Button>
+              </div>
+            ) : null}
           </div>
-          {currentUser ? (
-            <Button onClick={() => openProjectDialog()}>
-              <Plus className="size-4" />
-              New project
-            </Button>
-          ) : null}
-        </section>
+        </FadeIn>
 
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          <StatusCard label="Database" ready={integrations.databaseConnected ?? integrations.databaseConfigured} />
-          <StatusCard label="Authentication" ready={integrations.authConfigured} />
-          <StatusCard label="AI assistant" ready={integrations.aiConfigured} />
-          <StatusCard label="Realtime collaboration" ready={integrations.collabConfigured} />
-        </div>
+        <FadeIn delay={0.05} className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <StatusCard
+            label="Database"
+            ready={integrations.databaseConnected ?? integrations.databaseConfigured}
+            icon={Database}
+            accent="emerald"
+          />
+          <StatusCard
+            label="Authentication"
+            ready={integrations.authConfigured}
+            icon={ShieldCheck}
+            accent="sky"
+          />
+          <StatusCard
+            label="AI assistant"
+            ready={integrations.aiConfigured}
+            icon={Sparkles}
+            accent="violet"
+          />
+          <StatusCard
+            label="Realtime collaboration"
+            ready={integrations.collabConfigured}
+            icon={Radio}
+            accent="amber"
+          />
+        </FadeIn>
 
         {error ? <ErrorMessage>{error}</ErrorMessage> : null}
 
@@ -405,7 +526,7 @@ export function DashboardShell({
           />
         ) : loading ? (
           <div className="flex items-center justify-center py-16 text-sm text-muted-foreground">
-            <Loader2 className="mr-2 size-4 animate-spin" />
+            <Loader2 className="mr-2 size-4 animate-spin text-primary" />
             Loading projects...
           </div>
         ) : projects.length === 0 ? (
@@ -421,68 +542,97 @@ export function DashboardShell({
             }
           />
         ) : (
-          <section className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-            {projects.map((project) => (
-              <Card key={project.id} className="flex flex-col">
-                <CardHeader className="pb-3">
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <CardTitle className="truncate text-base">{project.name}</CardTitle>
-                      <CardDescription className="mt-1 line-clamp-2">
-                        {project.description || getTemplateMetadata(project.template ?? "static-html").description}
-                      </CardDescription>
-                    </div>
-                    <RoleBadge role={project.role} />
-                  </div>
-                </CardHeader>
-                <CardContent className="mt-auto space-y-4">
-                  <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
-                    <span className="rounded border border-border px-2 py-1">
-                      {getTemplateMetadata(project.template ?? "static-html").name}
-                    </span>
-                    <span className="rounded border border-border px-2 py-1">
-                      Updated {new Date(project.updatedAt).toLocaleDateString()}
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    <Button asChild size="sm" className="flex-1">
-                      <Link href={`/projects/${encodeURIComponent(project.id)}`}>
-                        Open project
-                      </Link>
+          <div className="space-y-5">
+            {filteredProjects.length === 0 ? (
+              <EmptyState
+                icon={Search}
+                title="No matching projects"
+                description="Try clearing your filter to see all projects."
+                action={
+                  searchQuery ? (
+                    <Button variant="outline" size="sm" onClick={() => setSearchQuery("")}>
+                      Clear filter
                     </Button>
-                    <Button
-                      variant="outline"
-                      size="icon"
-                      aria-label={`Manage collaborators for ${project.name}`}
-                      onClick={() => void openCollaborators(project)}
-                    >
-                      <Users className="size-4" />
-                    </Button>
-                    {project.role === "owner" || project.role === "admin" ? (
-                      <Button
-                        variant="outline"
-                        size="icon"
-                        aria-label={`Edit ${project.name}`}
-                        onClick={() => openProjectDialog(project)}
-                      >
-                        <Pencil className="size-4" />
-                      </Button>
-                    ) : null}
-                    {project.role === "owner" ? (
-                      <Button
-                        variant="outline"
-                        size="icon"
-                        aria-label={`Delete ${project.name}`}
-                        onClick={() => void deleteProject(project)}
-                      >
-                        <Trash2 className="size-4" />
-                      </Button>
-                    ) : null}
-                  </div>
-                </CardContent>
-              </Card>
-            ))}
-          </section>
+                  ) : undefined
+                }
+              />
+            ) : (
+              <StaggerGrid className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+                {filteredProjects.map((project) => {
+                  const meta = getTemplateMetadata(project.template ?? "static-html");
+                  const theme = getTemplateTheme(meta.framework);
+                  return (
+                  <StaggerItem key={project.id} className="h-full">
+                    <Card className="group relative flex h-full flex-col overflow-hidden border-white/[0.08] bg-card/85 backdrop-blur-sm transition-all hover:border-white/20 hover:shadow-xl hover:shadow-black/30">
+                      <div className={`h-1 w-full bg-gradient-to-r ${theme.stripe}`} />
+                      <CardHeader className="pb-3">
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <CardTitle className="truncate text-base group-hover:text-sky-300 transition-colors">
+                              {project.name}
+                            </CardTitle>
+                            <CardDescription className="mt-1 line-clamp-2">
+                              {project.description || meta.description}
+                            </CardDescription>
+                          </div>
+                          <RoleBadge role={project.role} />
+                        </div>
+                      </CardHeader>
+                      <CardContent className="mt-auto space-y-4">
+                        <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
+                          <span className={`rounded-md border px-2 py-0.5 font-medium ${theme.badge}`}>
+                            {meta.name}
+                          </span>
+                          <span className="rounded-md border border-border px-2 py-0.5">
+                            Updated {new Date(project.updatedAt).toLocaleDateString()}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          <Button asChild size="sm" className="flex-1 bg-primary/90 hover:bg-primary">
+                            <Link href={`/projects/${encodeURIComponent(project.id)}`}>
+                              Open project
+                            </Link>
+                          </Button>
+                          <Button
+                            variant="outline"
+                            size="icon"
+                            className="hover:border-sky-400/40 hover:text-sky-300"
+                            aria-label={`Manage collaborators for ${project.name}`}
+                            onClick={() => void openCollaborators(project)}
+                          >
+                            <Users className="size-4" />
+                          </Button>
+                          {project.role === "owner" || project.role === "admin" ? (
+                            <Button
+                              variant="outline"
+                              size="icon"
+                              className="hover:border-violet-400/40 hover:text-violet-300"
+                              aria-label={`Edit ${project.name}`}
+                              onClick={() => openProjectDialog(project)}
+                            >
+                              <Pencil className="size-4" />
+                            </Button>
+                          ) : null}
+                          {project.role === "owner" ? (
+                            <Button
+                              variant="outline"
+                              size="icon"
+                              className="hover:border-rose-400/40 hover:text-rose-300"
+                              aria-label={`Delete ${project.name}`}
+                              onClick={() => void deleteProject(project)}
+                            >
+                              <Trash2 className="size-4" />
+                            </Button>
+                          ) : null}
+                        </div>
+                      </CardContent>
+                    </Card>
+                  </StaggerItem>
+                  );
+                })}
+              </StaggerGrid>
+            )}
+          </div>
         )}
       </div>
 
@@ -719,13 +869,46 @@ export function DashboardShell({
   );
 }
 
-function StatusCard({ label, ready }: { label: string; ready: boolean }) {
+const ACCENT_ICON_STYLES = {
+  emerald: "border-emerald-400/30 bg-emerald-500/15 text-emerald-300",
+  sky: "border-sky-400/30 bg-sky-500/15 text-sky-300",
+  violet: "border-violet-400/30 bg-violet-500/15 text-violet-300",
+  amber: "border-amber-400/30 bg-amber-500/15 text-amber-300",
+} as const;
+
+function StatusCard({
+  label,
+  ready,
+  icon: Icon,
+  accent,
+}: {
+  label: string;
+  ready: boolean;
+  icon: React.ComponentType<{ className?: string }>;
+  accent: keyof typeof ACCENT_ICON_STYLES;
+}) {
   return (
-    <div className="rounded-lg border border-border bg-card px-4 py-3">
-      <p className="text-xs text-muted-foreground">{label}</p>
-      <p className={`mt-1 text-sm font-medium ${ready ? "text-emerald-400" : "text-muted-foreground"}`}>
-        {ready ? "Available" : "Not configured"}
-      </p>
+    <div className="flex items-center justify-between rounded-xl border border-white/[0.08] bg-card/80 px-4 py-3.5 backdrop-blur-sm transition-all hover:border-white/15">
+      <div className="flex items-center gap-3">
+        <div
+          className={`flex size-9 items-center justify-center rounded-lg border ${ACCENT_ICON_STYLES[accent]}`}
+        >
+          <Icon className="size-4" />
+        </div>
+        <div>
+          <p className="text-xs text-muted-foreground">{label}</p>
+          <p className={`mt-0.5 text-sm font-semibold ${ready ? "text-foreground" : "text-muted-foreground"}`}>
+            {ready ? "Available" : "Not configured"}
+          </p>
+        </div>
+      </div>
+      <span
+        className={`size-2.5 rounded-full ${
+          ready
+            ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]"
+            : "bg-muted-foreground/40"
+        }`}
+      />
     </div>
   );
 }

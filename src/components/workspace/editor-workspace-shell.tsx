@@ -15,6 +15,7 @@ import {
   TerminalSquare,
   Users,
 } from "lucide-react";
+import { AnimatePresence, motion } from "framer-motion";
 import { DevSyncBrand } from "@/components/layout/devsync-brand";
 import { EmptyState } from "@/components/feedback/empty-state";
 import {
@@ -31,6 +32,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { AnimatedMessage, MOTION_EASE } from "@/components/ui/motion";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -91,6 +93,9 @@ export function EditorWorkspaceShell({
   const [chatDraft, setChatDraft] = React.useState("");
   const [chatSending, setChatSending] = React.useState(false);
   const [chatError, setChatError] = React.useState<string | null>(null);
+  const [chatHasMore, setChatHasMore] = React.useState(false);
+  const [chatNextCursor, setChatNextCursor] = React.useState<string | null>(null);
+  const [chatLoadingOlder, setChatLoadingOlder] = React.useState(false);
   const [settingsOpen, setSettingsOpen] = React.useState(false);
   const [activeSaveStatus, setActiveSaveStatus] =
     React.useState<SaveStatus>(saveStatus);
@@ -124,30 +129,71 @@ export function EditorWorkspaceShell({
     }
     let cancelled = false;
     void fetch(
-      `/api/projects/${encodeURIComponent(projectId)}/messages?limit=50`
+      `/api/projects/${encodeURIComponent(projectId)}/messages?limit=30`
     )
       .then((res) => (res.ok ? res.json() : null))
-      .then((body: { messages?: ChatMessageItem[] } | null) => {
-        const messages = body?.messages;
-        if (!cancelled && messages) {
-          setChatMessages((current) => {
-            const existingIds = new Set(current.map((m) => m.id));
-            const merged = [
-              ...current,
-              ...messages.filter((m) => !existingIds.has(m.id)),
-            ];
-            return merged.sort(
-              (a, b) => a.createdAt.localeCompare(b.createdAt)
-            );
-          });
+      .then(
+        (
+          body: {
+            messages?: ChatMessageItem[];
+            pagination?: { hasMore?: boolean; nextCursor?: string | null };
+          } | null
+        ) => {
+          const messages = body?.messages;
+          if (!cancelled && messages) {
+            setChatHasMore(Boolean(body.pagination?.hasMore));
+            setChatNextCursor(body.pagination?.nextCursor ?? null);
+            setChatMessages((current) => {
+              const existingIds = new Set(current.map((m) => m.id));
+              const merged = [
+                ...current,
+                ...messages.filter((m) => !existingIds.has(m.id)),
+              ];
+              return merged.sort(
+                (a, b) => a.createdAt.localeCompare(b.createdAt)
+              );
+            });
+          }
         }
-      })
+      )
       .catch(() => { });
     return () => {
       cancelled = true;
       setChatMessages([]);
+      setChatHasMore(false);
+      setChatNextCursor(null);
     };
   }, [projectId]);
+
+  const handleLoadOlderMessages = async () => {
+    if (!projectId || !chatHasMore || !chatNextCursor || chatLoadingOlder) return;
+    setChatLoadingOlder(true);
+    try {
+      const res = await fetch(
+        `/api/projects/${encodeURIComponent(projectId)}/messages?limit=30&cursor=${encodeURIComponent(chatNextCursor)}`
+      );
+      if (!res.ok) return;
+      const body = (await res.json()) as {
+        messages?: ChatMessageItem[];
+        pagination?: { hasMore?: boolean; nextCursor?: string | null };
+      };
+      const older = body.messages ?? [];
+      setChatHasMore(Boolean(body.pagination?.hasMore));
+      setChatNextCursor(body.pagination?.nextCursor ?? null);
+      if (older.length > 0) {
+        setChatMessages((current) => {
+          const existingIds = new Set(current.map((m) => m.id));
+          const merged = [
+            ...older.filter((m) => !existingIds.has(m.id)),
+            ...current,
+          ];
+          return merged.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+        });
+      }
+    } finally {
+      setChatLoadingOlder(false);
+    }
+  };
 
   const handleChatSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -295,7 +341,8 @@ export function EditorWorkspaceShell({
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-background text-foreground">
       {/* Top IDE Bar */}
-      <header className="grid h-10 shrink-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3 border-b border-border bg-card px-3">
+      <header className="relative grid h-11 shrink-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3 border-b border-border bg-card/95 px-3 backdrop-blur-md">
+        <div className="pointer-events-none absolute inset-x-0 top-0 h-[1.5px] bg-gradient-to-r from-sky-400/70 via-violet-400/70 to-emerald-400/70" />
         <div className="flex items-center gap-2 min-w-0">
           <Tooltip>
             <TooltipTrigger asChild>
@@ -419,8 +466,16 @@ export function EditorWorkspaceShell({
       {/* Main Workbench Area */}
       <div className="flex flex-1 min-h-0 flex-col lg:flex-row overflow-hidden">
         {/* Left Sidebar: Project Chat + AI Assistant */}
+        <AnimatePresence initial={false}>
         {leftSidebarOpen ? (
-          <aside className="flex h-72 lg:h-auto w-full lg:w-80 shrink-0 flex-col border-b lg:border-b-0 lg:border-r border-border bg-card min-h-0">
+          <motion.aside
+            key="left-sidebar"
+            initial={{ opacity: 0, x: -16 }}
+            animate={{ opacity: 1, x: 0 }}
+            exit={{ opacity: 0, x: -16 }}
+            transition={{ duration: 0.2, ease: MOTION_EASE }}
+            className="flex h-72 lg:h-auto w-full lg:w-80 shrink-0 flex-col border-b lg:border-b-0 lg:border-r border-border bg-card/95 min-h-0"
+          >
             <Tabs
               value={leftSidebarTab}
               onValueChange={(value) =>
@@ -447,7 +502,10 @@ export function EditorWorkspaceShell({
               >
                 <div className="flex items-center justify-between border-b border-border px-3 py-1.5 text-[11px] text-muted-foreground">
                   <span>Project channel</span>
-                  <span>
+                  <span className="flex items-center gap-1.5">
+                    {projectId && socketConnected ? (
+                      <span className="size-1.5 rounded-full bg-emerald-400" />
+                    ) : null}
                     {!projectId
                       ? "No project"
                       : socketConnected
@@ -458,10 +516,23 @@ export function EditorWorkspaceShell({
                 <ScrollArea className="flex-1 min-h-0">
                   {chatMessages.length ? (
                     <div className="space-y-2.5 p-3">
+                      {chatHasMore ? (
+                        <div className="flex justify-center pb-1">
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="xs"
+                            disabled={chatLoadingOlder}
+                            onClick={() => void handleLoadOlderMessages()}
+                          >
+                            {chatLoadingOlder ? "Loading..." : "Load older messages"}
+                          </Button>
+                        </div>
+                      ) : null}
                       {chatMessages.map((msg) => (
-                        <div
+                        <AnimatedMessage
                           key={msg.id}
-                          className="rounded-md border border-border bg-background/70 p-2 text-xs"
+                          className="rounded-lg border border-border/80 bg-background/70 p-2.5 text-xs transition-colors hover:border-border"
                         >
                           <div className="mb-1 flex items-center justify-between gap-2">
                             <span className="flex items-center gap-1.5 font-medium text-foreground">
@@ -484,7 +555,7 @@ export function EditorWorkspaceShell({
                           <p className="whitespace-pre-wrap break-words text-muted-foreground">
                             {msg.content}
                           </p>
-                        </div>
+                        </AnimatedMessage>
                       ))}
                       {chatError ? (
                         <p role="alert" className="text-xs text-destructive">
@@ -542,12 +613,12 @@ export function EditorWorkspaceShell({
               </TabsContent>
 
               <TabsContent value="ai" className="flex flex-1 min-h-0 flex-col">
-                <div className="flex items-center justify-between border-b border-border px-3 py-1.5 text-[11px] text-muted-foreground">
-                  <span className="flex items-center gap-1.5 font-medium text-foreground">
-                    <Bot className="size-3.5 text-primary" />
+                <div className="flex items-center justify-between border-b border-border bg-gradient-to-r from-violet-500/10 to-sky-500/5 px-3 py-1.5 text-[11px] text-muted-foreground">
+                  <span className="flex items-center gap-1.5 font-medium text-violet-300">
+                    <Bot className="size-3.5 text-violet-400" />
                     AI Assistant
                   </span>
-                  <span className="font-mono text-[10px]">
+                  <span className="rounded bg-violet-500/15 px-1.5 py-0.5 font-mono text-[10px] text-violet-300">
                     nemotron-3-ultra
                   </span>
                 </div>
@@ -556,11 +627,11 @@ export function EditorWorkspaceShell({
                   {aiMessages.length ? (
                     <div className="space-y-3 p-3">
                       {aiMessages.map((message, index) => (
-                        <div
+                        <AnimatedMessage
                           key={`${index}-${message.role}`}
-                          className={`rounded-md border p-2.5 text-xs ${message.role === "assistant"
+                          className={`rounded-lg border p-2.5 text-xs ${message.role === "assistant"
                               ? "border-primary/30 bg-primary/10"
-                              : "border-border bg-background/70"
+                              : "border-border/80 bg-background/70"
                             }`}
                         >
                           <p className="mb-1 font-medium text-muted-foreground">
@@ -569,7 +640,7 @@ export function EditorWorkspaceShell({
                           <p className="whitespace-pre-wrap">
                             {message.content || (aiLoading ? "Thinking..." : "")}
                           </p>
-                        </div>
+                        </AnimatedMessage>
                       ))}
                       {aiError ? (
                         <p role="alert" className="text-xs text-destructive">
@@ -623,8 +694,9 @@ export function EditorWorkspaceShell({
                 </form>
               </TabsContent>
             </Tabs>
-          </aside>
+          </motion.aside>
         ) : null}
+        </AnimatePresence>
 
         <ProjectWorkbench
           key={projectId ?? ""}

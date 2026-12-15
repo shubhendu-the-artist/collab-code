@@ -240,6 +240,7 @@ export interface SessionUser {
   name: string;
   email: string;
   avatarColor: string;
+  avatar: string | null;
 }
 
 export interface HealthStatusPayload {

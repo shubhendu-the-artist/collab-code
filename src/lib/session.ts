@@ -16,6 +16,7 @@ export async function getCurrentUser(): Promise<SessionUser | null> {
     name: user.name ?? "Developer",
     email: user.email,
     avatarColor: user.avatarColor ?? "#38bdf8",
+    avatar: (user as { avatar?: string | null }).avatar ?? null,
   };
 }
 
